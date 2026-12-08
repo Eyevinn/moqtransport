@@ -50,6 +50,9 @@ func (h *moqHandler) runServer(ctx context.Context, addr string, tlsConfig *tls.
 		// Required by webtransport-go v0.12.0 (draft-ietf-webtrans-http3-16):
 		// Server.ServeQUICConn rejects connections without it.
 		EnableStreamResetPartialDelivery: true,
+		// Required by webtransport-go v0.14.0 as well. quicmoq releases the
+		// credit of each stream it accepts, so native QUIC is not limited by it.
+		RequireStreamCreditRelease: true,
 	})
 	if err != nil {
 		return err
