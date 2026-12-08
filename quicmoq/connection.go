@@ -29,6 +29,12 @@ func (c *connection) AcceptStream(ctx context.Context) (moqtransport.Stream, err
 	if err != nil {
 		return nil, err
 	}
+	// Let the peer open a new stream once this one completes, as it may by
+	// default. A listener shared with WebTransport must set
+	// quic.Config.RequireStreamCreditRelease, and without this call each
+	// accepted stream would then count towards the peer's limit for good.
+	// Without that option the call has no effect.
+	s.ReleaseStreamCredit()
 	return &Stream{
 		stream: s,
 	}, nil
@@ -39,6 +45,7 @@ func (c *connection) AcceptUniStream(ctx context.Context) (moqtransport.ReceiveS
 	if err != nil {
 		return nil, err
 	}
+	s.ReleaseStreamCredit() // see AcceptStream
 	return &ReceiveStream{
 		stream: s,
 	}, nil
