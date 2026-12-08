@@ -60,7 +60,13 @@ func startServer(t *testing.T, ctx context.Context) string {
 
 	done := make(chan error, 1)
 	go func() { done <- server.runServer(ctx, addr, tlsConfig) }()
-	t.Cleanup(func() { <-done })
+	// The caller cancels ctx before cleanup runs, and the server then stops
+	// with no error.
+	t.Cleanup(func() {
+		if err := <-done; err != nil {
+			t.Errorf("server failed: %v", err)
+		}
+	})
 
 	// The listener is up within a moment; a failed dial below would report it
 	// anyway, so this only avoids a first-attempt failure.
