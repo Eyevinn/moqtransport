@@ -176,10 +176,10 @@ func ValidateSetup(m *Setup, fromClient bool, webTransport bool) error {
 			continue
 		}
 		if !fromClient {
-			return setupOptionError{option: typ, reason: "sent by a server"}
+			return SetupOptionError{Option: typ, Reason: "sent by a server"}
 		}
 		if webTransport {
-			return setupOptionError{option: typ, reason: "sent over WebTransport"}
+			return SetupOptionError{Option: typ, Reason: "sent over WebTransport"}
 		}
 	}
 	return nil

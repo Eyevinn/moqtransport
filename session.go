@@ -69,11 +69,13 @@ type Session struct {
 
 	// Path is the PATH Setup Option, the path-abempty portion of a moqt:// URI.
 	// It is for native QUIC clients only: a server that sends one, or anyone
-	// who sends one over WebTransport, has the session closed.
+	// who sends one over WebTransport, has the session closed with
+	// INVALID_PATH. A server reads the client's with PeerPath.
 	Path string
 
 	// Authority is the AUTHORITY Setup Option, naming the server the session is
-	// for when the transport does not.
+	// for when the transport does not. The same rules as for Path apply, with
+	// INVALID_AUTHORITY.
 	Authority string
 
 	// Implementation is a free-form name and version reported to the peer, for
@@ -222,6 +224,10 @@ func (s *Session) Run(ctx context.Context, conn Connection) error {
 		_ = s.closeWithError(SessionErrorProtocolViolation, err.Error())
 		return err
 	}
+	if err := s.checkPeerSetup(peerSetup); err != nil {
+		s.fail(err)
+		return err
+	}
 	s.peerSetup = peerSetup
 
 	// The handshake is done, so anything held while it ran can be handled now.
@@ -238,6 +244,49 @@ func (s *Session) Run(ctx context.Context, conn Connection) error {
 
 // Version returns the draft this session speaks.
 func (s *Session) Version() Version { return s.version }
+
+// PeerPath returns the PATH Setup Option the client sent, and whether it sent
+// one. Only a server can receive one: Run refuses it from a server or over
+// WebTransport. A server that does not serve the path closes the session with
+// SessionErrorInvalidPath (draft-18 Section 10.3.1.2, draft-22 Section 9.1.2).
+func (s *Session) PeerPath() (string, bool) {
+	if s.peerSetup == nil {
+		return "", false
+	}
+	return s.peerSetup.Path()
+}
+
+// PeerAuthority returns the AUTHORITY Setup Option the client sent, and
+// whether it sent one, on the same terms as PeerPath. A server that does not
+// serve the authority closes the session with SessionErrorInvalidAuthority.
+func (s *Session) PeerAuthority() (string, bool) {
+	if s.peerSetup == nil {
+		return "", false
+	}
+	return s.peerSetup.Authority()
+}
+
+// checkPeerSetup applies the rules on the peer's SETUP that depend on who
+// sent it and over what: PATH and AUTHORITY come only from a client on native
+// QUIC.
+func (s *Session) checkPeerSetup(setup *wire2.Setup) error {
+	err := wire2.ValidateSetup(setup,
+		s.conn.Perspective() == PerspectiveServer, s.conn.Protocol() == ProtocolWebTransport)
+	if err == nil {
+		return nil
+	}
+	code := SessionErrorProtocolViolation
+	var optionErr wire2.SetupOptionError
+	if errors.As(err, &optionErr) {
+		switch optionErr.Option {
+		case wire2.SetupOptionPath:
+			code = SessionErrorInvalidPath
+		case wire2.SetupOptionAuthority:
+			code = SessionErrorInvalidAuthority
+		}
+	}
+	return ProtocolError{code: code, message: err.Error()}
+}
 
 // Context is cancelled when the session ends. [context.Cause] says why.
 func (s *Session) Context() context.Context { return s.ctx }
