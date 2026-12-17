@@ -103,7 +103,8 @@ func TestParameterScopes(t *testing.T) {
 		{Version22, ContextSubscribeOk, ParamAuthorizationToken, false},
 		{Version22, ContextRequestUpdateOk, ParamAuthorizationToken, false},
 	} {
-		err := CheckParameters(tc.version, tc.ctx, Parameters{{Type: tc.typ}})
+		// 1 is a valid value for every parameter whose value is checked.
+		err := CheckParameters(tc.version, tc.ctx, Parameters{{Type: tc.typ, Number: 1}})
 		if tc.allowed {
 			assert.NoError(t, err, "%v %v %s", tc.version, tc.ctx, ParameterName(tc.typ))
 		} else {
