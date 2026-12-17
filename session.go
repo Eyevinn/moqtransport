@@ -786,6 +786,10 @@ func (s *Session) receiveDatagrams() {
 		if err != nil {
 			return
 		}
+		if wire2.IsPaddingDatagram(data) {
+			// Section 11.5.2: the receiver MUST discard it.
+			continue
+		}
 		datagram, err := wire2.ParseObjectDatagram(data, s.version)
 		if err != nil {
 			s.fail(err)
