@@ -24,6 +24,61 @@ func awaitClosed(t *testing.T, s *Session, code SessionErrorCode) {
 	assert.ErrorContains(t, context.Cause(s.Context()), code.String())
 }
 
+// Section 3.3: a control stream must not be closed for the life of the
+// session, and a reset closes it as surely as a FIN does.
+func TestControlStreamResetClosesTheSession(t *testing.T) {
+	forEachVersion(t, func(t *testing.T, version wire2.Version) {
+		client, server := &Session{}, &Session{}
+		runSessionsVersion(t, version, client, server)
+
+		client.control.local.Reset(uint32(StreamErrorInternal))
+		awaitViolation(t, server, "reset its control stream")
+	})
+}
+
+// Whatever follows SETUP on the control stream is read as a control message,
+// and one that is malformed or does not belong there closes the session.
+func TestBadMessageOnTheControlStream(t *testing.T) {
+	for name, raw := range map[string]func(wire2.Version) []byte{
+		// SUBSCRIBE opens a request stream of its own.
+		"request message": func(version wire2.Version) []byte {
+			buf, _ := wire2.AppendControlMessage(nil, &wire2.Subscribe{
+				RequestID: 0, TrackNamespace: [][]byte{[]byte("ns")}, TrackName: []byte("t"),
+				Parameters: wire2.Parameters{},
+			}, version)
+			return buf
+		},
+		// A GOAWAY whose New Session URI Length runs past its body.
+		"malformed GOAWAY": func(wire2.Version) []byte { return []byte{0x10, 0x00, 0x03, 0xFF, 0xFF, 0xFF} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			forEachVersion(t, func(t *testing.T, version wire2.Version) {
+				client, server := &Session{}, &Session{}
+				runSessionsVersion(t, version, client, server)
+
+				_, err := client.control.local.Write(raw(version))
+				require.NoError(t, err)
+				awaitClosed(t, server, SessionErrorProtocolViolation)
+			})
+		})
+	}
+}
+
+// The connection closing underneath the control stream is not the peer
+// resetting it: the session ends with the connection's own cause.
+func TestControlStreamFailsWithTheConnection(t *testing.T) {
+	forEachVersion(t, func(t *testing.T, version wire2.Version) {
+		client, server := &Session{}, &Session{}
+		runSessionsVersion(t, version, client, server)
+
+		require.NoError(t, client.Close(SessionErrorNoError, "bye"))
+		synctest.Wait()
+		time.Sleep(2 * controlStreamResetGrace)
+		require.Error(t, server.Context().Err())
+		assert.ErrorContains(t, context.Cause(server.Context()), "connection closed")
+	})
+}
+
 // Section 11.5: padding is discarded, on a stream and in a datagram alike.
 func TestPaddingIsDiscarded(t *testing.T) {
 	forEachVersion(t, func(t *testing.T, version wire2.Version) {
