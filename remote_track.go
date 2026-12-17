@@ -61,6 +61,10 @@ type PublishDone struct {
 // and the Objects that come back.
 type RemoteTrack struct {
 	*requestStream
+	// goAwayNotice gives PeerGoAway and PeerGoingAway: the publisher may
+	// send GOAWAY on the request stream to ask for the request to be issued
+	// again, on the session it names or on this one.
+	*goAwayNotice
 
 	session   subscriberSession
 	requestID uint64
@@ -149,6 +153,7 @@ func newRemoteTrack(sessionCtx context.Context, rs *requestStream, session subsc
 	deliveryCtx, cancelDelivery := context.WithCancelCause(sessionCtx)
 	return &RemoteTrack{
 		requestStream:  rs,
+		goAwayNotice:   rs.goAway,
 		session:        session,
 		requestID:      requestID,
 		namespace:      namespace,

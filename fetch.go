@@ -429,6 +429,10 @@ func WithFetchTrackProperties(properties KVPList) FetchOkOption {
 // Objects that come back on a stream of their own.
 type FetchStream struct {
 	*requestStream
+	// goAwayNotice gives PeerGoAway and PeerGoingAway: the publisher may
+	// send GOAWAY on the request stream to ask for the request to be issued
+	// again, on the session it names or on this one.
+	*goAwayNotice
 
 	session   fetchSession
 	requestID uint64
@@ -782,9 +786,10 @@ func (s *Session) fetch(ctx context.Context, msg *wire2.Fetch, opts ...FetchOpti
 	if err != nil {
 		return nil, err
 	}
-	rs := newRequestStream(s.ctx, stream, s.qlog, s.version)
+	rs := s.newRequest(stream, true)
 	fetch := &FetchStream{
 		requestStream: rs,
+		goAwayNotice:  rs.goAway,
 		session:       s,
 		requestID:     msg.RequestID,
 		order:         order,

@@ -110,6 +110,15 @@ func (t *peerRequestIDs) use(id uint64) error {
 	}
 }
 
+// next returns the smallest ID the peer has not used yet: the Request ID a
+// draft-18 GOAWAY carries, below which every request was or might have been
+// processed.
+func (t *peerRequestIDs) next() uint64 {
+	t.lock.Lock()
+	defer t.lock.Unlock()
+	return t.lowest
+}
+
 // raiseLowest moves the low water mark up to mark, which has lowest's parity,
 // forgetting the IDs below it. Stepping through the IDs costs one step per ID
 // the mark passes, and scanning the map one per ID held; taking the cheaper

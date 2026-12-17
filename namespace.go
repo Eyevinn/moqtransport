@@ -120,6 +120,10 @@ func (r *PublishNamespaceRequest) handleMessage(msg wire2.ControlMessage) error 
 // PUBLISH_NAMESPACE the peer accepted.
 type NamespacePublication struct {
 	*requestStream
+	// goAwayNotice gives PeerGoAway and PeerGoingAway: the peer may
+	// send GOAWAY on the request stream to ask for the request to be issued
+	// again, on the session it names or on this one.
+	*goAwayNotice
 
 	requestID uint64
 	namespace []string
@@ -201,9 +205,10 @@ func (s *Session) PublishNamespace(ctx context.Context, namespace []string) (*Na
 	if err != nil {
 		return nil, err
 	}
-	rs := newRequestStream(s.ctx, stream, s.qlog, s.version)
+	rs := s.newRequest(stream, true)
 	publication := &NamespacePublication{
 		requestStream: rs,
+		goAwayNotice:  rs.goAway,
 		requestID:     msg.RequestID,
 		namespace:     namespace,
 		established:   make(chan struct{}),
@@ -374,6 +379,10 @@ type NamespaceEvent struct {
 // NamespaceSubscription is a SUBSCRIBE_NAMESPACE this endpoint made.
 type NamespaceSubscription struct {
 	*requestStream
+	// goAwayNotice gives PeerGoAway and PeerGoingAway: the peer may
+	// send GOAWAY on the request stream to ask for the request to be issued
+	// again, on the session it names or on this one.
+	*goAwayNotice
 
 	requestID uint64
 	prefix    []string
@@ -531,9 +540,10 @@ func (s *Session) SubscribeNamespace(ctx context.Context, prefix []string) (*Nam
 	if err != nil {
 		return nil, err
 	}
-	rs := newRequestStream(s.ctx, stream, s.qlog, s.version)
+	rs := s.newRequest(stream, true)
 	subscription := &NamespaceSubscription{
 		requestStream: rs,
+		goAwayNotice:  rs.goAway,
 		requestID:     msg.RequestID,
 		prefix:        slices.Clone(prefix),
 		established:   make(chan struct{}),
