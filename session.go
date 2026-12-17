@@ -810,11 +810,7 @@ func (s *Session) readControlStream() {
 	for {
 		msg, err := s.control.read()
 		if err != nil {
-			if errors.Is(err, io.EOF) {
-				// Section 3.3: a control stream MUST NOT be closed for the
-				// life of the session.
-				s.fail(errControlStreamClosed)
-			}
+			s.controlStreamFailed(err)
 			return
 		}
 		if _, ok := msg.(*wire2.GoAwayCtrl); !ok {
@@ -824,6 +820,47 @@ func (s *Session) readControlStream() {
 		// GOAWAY handling belongs with session migration, which is not
 		// implemented yet. Reading it keeps the stream moving.
 	}
+}
+
+// controlStreamResetGrace is how long a failed read on the peer's control
+// stream waits for the connection to be reported closed before it is taken
+// for a reset; see controlStreamFailed.
+const controlStreamResetGrace = time.Second
+
+// controlStreamFailed ends the session when the peer's control stream stops
+// delivering messages. Section 3.3 forbids ending a control stream for the
+// life of the session, by FIN or by reset, and a message that cannot be
+// parsed is a PROTOCOL_VIOLATION there as anywhere.
+//
+// A read also fails when the connection goes away, which is no fault of the
+// stream, and the accept loops record why. The transport fails its streams
+// before it reports the connection closed, so a failure that is neither a FIN
+// nor a malformed message waits for that report, briefly, before it is taken
+// for a reset.
+func (s *Session) controlStreamFailed(err error) {
+	var malformed *wire2.MalformedError
+	switch {
+	case errors.Is(err, io.EOF):
+		err = errControlStreamClosed
+	case errors.As(err, &malformed):
+		err = ProtocolError{code: SessionErrorProtocolViolation, message: err.Error()}
+	default:
+		timer := time.NewTimer(controlStreamResetGrace)
+		defer timer.Stop()
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-s.conn.Context().Done():
+			return
+		case <-timer.C:
+		}
+		err = errControlStreamReset
+	}
+	if s.ctx.Err() != nil {
+		// The session ended first, which is what failed the read.
+		return
+	}
+	s.fail(err)
 }
 
 // receiveDatagrams delivers Objects sent with Object Forwarding Preference =
@@ -941,6 +978,11 @@ var (
 	errControlStreamClosed = ProtocolError{
 		code:    SessionErrorProtocolViolation,
 		message: "peer closed its control stream",
+	}
+
+	errControlStreamReset = ProtocolError{
+		code:    SessionErrorProtocolViolation,
+		message: "peer reset its control stream",
 	}
 
 	errUnexpectedMessageOnControlStream = ProtocolError{
