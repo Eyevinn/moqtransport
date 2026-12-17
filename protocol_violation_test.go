@@ -13,6 +13,17 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// awaitClosed waits for s to close with code.
+func awaitClosed(t *testing.T, s *Session, code SessionErrorCode) {
+	t.Helper()
+	select {
+	case <-s.Context().Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("the session did not close")
+	}
+	assert.ErrorContains(t, context.Cause(s.Context()), code.String())
+}
+
 // Section 11.5: padding is discarded, on a stream and in a datagram alike.
 func TestPaddingIsDiscarded(t *testing.T) {
 	forEachVersion(t, func(t *testing.T, version wire2.Version) {
@@ -30,6 +41,63 @@ func TestPaddingIsDiscarded(t *testing.T) {
 
 		synctest.Wait()
 		assert.NoError(t, server.Context().Err())
+	})
+}
+
+// PATH and AUTHORITY come only from a client, and a server that sends either
+// has the session closed with the option's own code.
+func TestSetupOptionFromAServer(t *testing.T) {
+	for name, tc := range map[string]struct {
+		option wire2.KeyValuePair
+		code   SessionErrorCode
+	}{
+		"PATH":      {wire2.PathOption("/live"), SessionErrorInvalidPath},
+		"AUTHORITY": {wire2.AuthorityOption("example.com"), SessionErrorInvalidAuthority},
+	} {
+		t.Run(name, func(t *testing.T) {
+			forEachVersion(t, func(t *testing.T, version wire2.Version) {
+				clientConn, serverConn := newMemConnPair(version.ALPN())
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+
+				// A server that writes its SETUP by hand, since Run would
+				// refuse to send either option.
+				go func() {
+					stream, err := serverConn.OpenUniStreamSync(ctx)
+					if err != nil {
+						return
+					}
+					buf, _ := wire2.AppendControlMessage(nil, &wire2.Setup{Options: wire2.KVPList{tc.option}}, version)
+					_, _ = stream.Write(buf)
+				}()
+
+				client := &Session{}
+				err := client.Run(ctx, clientConn)
+				var protocolErr ProtocolError
+				require.ErrorAs(t, err, &protocolErr)
+				assert.Equal(t, tc.code, protocolErr.Code())
+				awaitClosed(t, client, tc.code)
+			})
+		})
+	}
+}
+
+// A server reads the PATH and AUTHORITY its client sent.
+func TestPeerPathAndAuthority(t *testing.T) {
+	forEachVersion(t, func(t *testing.T, version wire2.Version) {
+		client := &Session{Path: "/live?x=1", Authority: "example.com:443"}
+		server := &Session{}
+		runSessionsVersion(t, version, client, server)
+
+		path, ok := server.PeerPath()
+		assert.True(t, ok)
+		assert.Equal(t, "/live?x=1", path)
+		authority, ok := server.PeerAuthority()
+		assert.True(t, ok)
+		assert.Equal(t, "example.com:443", authority)
+
+		_, ok = client.PeerPath()
+		assert.False(t, ok)
 	})
 }
 
