@@ -3,11 +3,33 @@ package moqtransport
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 
+	"github.com/Eyevinn/locmaf/vi64"
 	"github.com/Eyevinn/moqtransport/internal/wire2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// Section 11.5: padding is discarded, on a stream and in a datagram alike.
+func TestPaddingIsDiscarded(t *testing.T) {
+	forEachVersion(t, func(t *testing.T, version wire2.Version) {
+		client, server := &Session{}, &Session{}
+		runSessionsVersion(t, version, client, server)
+
+		stream, err := client.conn.OpenUniStreamSync(context.Background())
+		require.NoError(t, err)
+		_, err = stream.Write(append(vi64.Append(nil, uint64(wire2.StreamTypePadding)), make([]byte, 100)...))
+		require.NoError(t, err)
+		require.NoError(t, stream.Close())
+
+		datagram := append(vi64.Append(nil, wire2.DatagramTypePadding), make([]byte, 20)...)
+		require.NoError(t, client.conn.SendDatagram(datagram))
+
+		synctest.Wait()
+		assert.NoError(t, server.Context().Err())
+	})
+}
 
 // A parameter value outside its defined range closes the session before the
 // request reaches a handler, rather than leaving it unanswered.
