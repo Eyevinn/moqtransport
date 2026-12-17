@@ -218,7 +218,44 @@ func CheckParameters(version Version, ctx ParameterContext, pp Parameters) error
 			return parameterNotAllowedError{parameterType: p.Type, context: ctx}
 		}
 	}
+	return checkValues(pp)
+}
+
+// checkValues reports a parameter whose value is outside the range its
+// definition allows. FORWARD and INCLUDE_PROPERTIES are 0 or 1, and
+// GROUP_ORDER is Ascending or Descending; anything else, wherever it appears,
+// closes the session with PROTOCOL_VIOLATION (draft-18 Sections 10.2.8 and
+// 10.2.12, draft-22 Sections 9.20.8, 9.20.18 and 9.20.21). Checking it here,
+// where every message passes, rather than where a value is read keeps a
+// request with a bad value from reaching a handler at all.
+func checkValues(pp Parameters) error {
+	for _, p := range pp {
+		switch p.Type {
+		case ParamForward, ParamIncludeProperties:
+			if p.Number > 1 {
+				return invalidParameterValueError{parameterType: p.Type, value: p.Number}
+			}
+		case ParamGroupOrder:
+			if !GroupOrder(p.Number).Valid() {
+				return invalidParameterValueError{parameterType: p.Type, value: p.Number}
+			}
+		case ParamFillParameters:
+			if err := checkValues(p.Params); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
+}
+
+// invalidParameterValueError is a parameter value outside its defined range.
+type invalidParameterValueError struct {
+	parameterType uint64
+	value         uint64
+}
+
+func (e invalidParameterValueError) Error() string {
+	return fmt.Sprintf("%s has the invalid value %d", ParameterName(e.parameterType), e.value)
 }
 
 // parameterNotAllowedError is a parameter outside the messages its definition
