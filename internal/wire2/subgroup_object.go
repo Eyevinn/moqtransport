@@ -46,8 +46,11 @@ func NewSubgroupReader(h *SubgroupHeader, r byteReader, version Version) *Subgro
 }
 
 // Next reads the next Object. It returns io.EOF, and only io.EOF, when the
-// stream ends cleanly between Objects; a stream that ends part-way through one
-// gives io.ErrUnexpectedEOF, which Section 11.4 makes a PROTOCOL_VIOLATION.
+// stream ends cleanly between Objects. An Object that cannot be parsed,
+// including one the stream ends part-way through, is a *MalformedObjectError,
+// which Section 11.4 makes a PROTOCOL_VIOLATION; one over MaxObjectSize is
+// ErrObjectTooLarge, and the stream failing underneath, a reset say, is
+// returned as it is.
 func (s *SubgroupReader) Next() (*SubgroupObject, error) {
 	delta, err := vi64.Read(s.r)
 	if err != nil {
@@ -58,7 +61,7 @@ func (s *SubgroupReader) Next() (*SubgroupObject, error) {
 	obj := &SubgroupObject{}
 	if s.haveObject {
 		if obj.ObjectID, err = addObjectID(s.prevObjectID, delta); err != nil {
-			return nil, err
+			return nil, malformedObject(err)
 		}
 	} else {
 		// The first Object's delta is the Object ID itself, so a subgroup of
@@ -74,19 +77,19 @@ func (s *SubgroupReader) Next() (*SubgroupObject, error) {
 
 	payloadLen, err := vi64.Read(s.r)
 	if err != nil {
-		return nil, unexpectedEOF(err)
+		return nil, objectTruncated(err)
 	}
 	if payloadLen == 0 {
 		status, err := vi64.Read(s.r)
 		if err != nil {
-			return nil, unexpectedEOF(err)
+			return nil, objectTruncated(err)
 		}
 		obj.Status = ObjectStatus(status)
 		if !obj.Status.valid() {
-			return nil, errInvalidObjectStatus
+			return nil, malformedObject(errInvalidObjectStatus)
 		}
 		if obj.Status != ObjectStatusNormal && len(obj.Properties) > 0 {
-			return nil, errPropertiesOnNonNormalObject
+			return nil, malformedObject(errPropertiesOnNonNormalObject)
 		}
 	} else if obj.Payload, err = readBytes(s.r, payloadLen, s.MaxObjectSize); err != nil {
 		return nil, err

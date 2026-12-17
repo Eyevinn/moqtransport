@@ -3,6 +3,7 @@ package wire2
 import (
 	"errors"
 	"fmt"
+	"io"
 	"math"
 )
 
@@ -247,6 +248,33 @@ type MalformedHeaderError struct {
 func (e *MalformedHeaderError) Error() string { return "malformed stream header: " + e.Err.Error() }
 
 func (e *MalformedHeaderError) Unwrap() error { return e.Err }
+
+// MalformedObjectError is an Object on a subgroup or fetch stream that could
+// not be parsed: an Object ID past 2^64-1, an invalid Object Status, invalid
+// Properties, or a stream that ended part-way through the Object. Like a
+// MalformedHeaderError it is a PROTOCOL_VIOLATION (draft-18 Sections 11.2.1
+// and 11.4). An Object over the reader's MaxObjectSize is ErrObjectTooLarge
+// instead, and the stream failing underneath is returned unwrapped.
+type MalformedObjectError struct {
+	Err error
+}
+
+func (e *MalformedObjectError) Error() string { return "malformed object: " + e.Err.Error() }
+
+func (e *MalformedObjectError) Unwrap() error { return e.Err }
+
+// malformedObject wraps a parse failure inside an Object.
+func malformedObject(err error) error { return &MalformedObjectError{Err: err} }
+
+// objectTruncated classifies a failed read inside an Object the way
+// headerTruncated does one inside a header.
+func objectTruncated(err error) error {
+	err = unexpectedEOF(err)
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		return malformedObject(err)
+	}
+	return err
+}
 
 // messageNotInDraftError means a message was sent on a session whose draft
 // does not define it.

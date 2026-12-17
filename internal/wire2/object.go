@@ -88,7 +88,7 @@ type byteReader interface {
 func readProperties(r byteReader, version Version, limit uint64) (KVPList, error) {
 	length, err := vi64.Read(r)
 	if err != nil {
-		return nil, unexpectedEOF(err)
+		return nil, objectTruncated(err)
 	}
 	if length == 0 {
 		return KVPList{}, nil
@@ -99,10 +99,10 @@ func readProperties(r byteReader, version Version, limit uint64) (KVPList, error
 	}
 	var pp KVPList
 	if _, err := pp.parseAll(body); err != nil {
-		return nil, err
+		return nil, malformedObject(err)
 	}
 	if err := ValidateObjectProperties(pp, version); err != nil {
-		return nil, err
+		return nil, malformedObject(err)
 	}
 	return pp, nil
 }
@@ -120,7 +120,7 @@ func readBytes(r io.Reader, length, limit uint64) ([]byte, error) {
 	if length <= eagerAlloc {
 		buf := make([]byte, length)
 		if _, err := io.ReadFull(r, buf); err != nil {
-			return nil, unexpectedEOF(err)
+			return nil, objectTruncated(err)
 		}
 		return buf, nil
 	}
@@ -131,7 +131,7 @@ func readBytes(r io.Reader, length, limit uint64) ([]byte, error) {
 		got, err := io.ReadFull(r, buf[len(buf):len(buf)+n])
 		buf = buf[:len(buf)+got]
 		if err != nil {
-			return nil, unexpectedEOF(err)
+			return nil, objectTruncated(err)
 		}
 	}
 	return buf, nil
