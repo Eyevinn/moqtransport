@@ -614,8 +614,7 @@ func (s *Session) handleSubgroupStream(stream ReceiveStream, reader *bufio.Reade
 		return nil
 	})
 	if err != nil {
-		s.abandonOversizedObject(stream, err)
-		s.failIfProtocolError(err)
+		s.dataStreamFailed(stream, err)
 	}
 	// The stream is over: deliver the end-of-subgroup marker (on sessions
 	// that asked for one) and count the stream toward the PUBLISH_DONE
@@ -827,8 +826,6 @@ func (s *Session) receiveDatagrams() {
 	}
 }
 
-// failIfProtocolError closes the session for errors that require it and lets
-// everything else stay local to the request it happened on.
 // headerFailed handles a unidirectional stream whose header could not be
 // read. A malformed header ends the session with a PROTOCOL_VIOLATION. A
 // stream that failed underneath it costs only that stream: a publisher may
@@ -843,6 +840,8 @@ func (s *Session) headerFailed(stream ReceiveStream, err error) {
 	stream.Stop(uint32(StreamErrorCancelled))
 }
 
+// failIfProtocolError closes the session for errors that require it and lets
+// everything else stay local to the request it happened on.
 func (s *Session) failIfProtocolError(err error) {
 	var protocolErr ProtocolError
 	if errors.As(err, &protocolErr) {
@@ -856,12 +855,21 @@ func (s *Session) maxObjectSize() uint64 {
 	return uint64(max(s.MaxObjectSize, 0))
 }
 
-// abandonOversizedObject stops a data stream whose reader gave up on an Object
-// over MaxObjectSize, so the peer stops sending the rest of it. The limit is
-// ours rather than the draft's, so the stream goes and the session stays.
-func (s *Session) abandonOversizedObject(stream ReceiveStream, err error) {
-	if errors.Is(err, wire2.ErrObjectTooLarge) {
+// dataStreamFailed handles a subgroup or fetch stream whose Objects could not
+// all be read. A malformed Object is a PROTOCOL_VIOLATION (Section 11.4) and
+// ends the session. One over MaxObjectSize stops the stream with
+// EXCESSIVE_LOAD, so the peer stops sending the rest of it: the limit is ours
+// rather than the draft's, so the stream goes and the session stays. A stream
+// that failed underneath, a reset say, costs only itself.
+func (s *Session) dataStreamFailed(stream ReceiveStream, err error) {
+	var malformed *wire2.MalformedObjectError
+	switch {
+	case errors.As(err, &malformed):
+		s.fail(ProtocolError{code: SessionErrorProtocolViolation, message: err.Error()})
+	case errors.Is(err, wire2.ErrObjectTooLarge):
 		stream.Stop(uint32(StreamErrorExcessiveLoad))
+	default:
+		s.failIfProtocolError(err)
 	}
 }
 

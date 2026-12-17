@@ -959,8 +959,7 @@ func (s *Session) handleFetchStream(stream ReceiveStream, reader *bufio.Reader) 
 				fetch.responseComplete(true)
 				return
 			}
-			s.abandonOversizedObject(stream, err)
-			s.failIfProtocolError(err)
+			s.dataStreamFailed(stream, err)
 			fetch.responseComplete(false)
 			return
 		}

@@ -2,8 +2,10 @@ package moqtransport
 
 import (
 	"context"
+	"math"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/Eyevinn/locmaf/vi64"
 	"github.com/Eyevinn/moqtransport/internal/wire2"
@@ -60,6 +62,112 @@ func TestSubscribeWithAnInvalidParameterValue(t *testing.T) {
 
 				awaitViolation(t, server, "invalid value")
 				assert.False(t, handled)
+			})
+		})
+	}
+}
+
+// subscribeWithRawSubgroup establishes a subscription and opens a subgroup
+// stream for it by hand, header written, so that a test can follow the header
+// with Objects the library would refuse to write.
+func subscribeWithRawSubgroup(t *testing.T, version wire2.Version) (client *Session, track *RemoteTrack, stream SendStream) {
+	t.Helper()
+	accepted := make(chan *Subscription, 1)
+	server := &Session{SubscribeHandler: SubscribeHandlerFunc(func(r *SubscribeRequest) {
+		if sub, err := r.Accept(); err == nil {
+			accepted <- sub
+		}
+	})}
+	client = &Session{}
+	runSessionsVersion(t, version, client, server)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	t.Cleanup(cancel)
+	track, err := client.Subscribe(ctx, []string{"ns"}, "t")
+	require.NoError(t, err)
+	sub := <-accepted
+
+	stream, err = server.conn.OpenUniStreamSync(ctx)
+	require.NoError(t, err)
+	header, err := wire2.AppendSubgroupHeader(nil, &wire2.SubgroupHeader{
+		TrackAlias: sub.TrackAlias(), GroupID: 1, SubgroupIDMode: wire2.SubgroupIDZero, DefaultPriority: true,
+	})
+	require.NoError(t, err)
+	_, err = stream.Write(header)
+	require.NoError(t, err)
+	return client, track, stream
+}
+
+// An Object that cannot be parsed is a PROTOCOL_VIOLATION (Section 11.4),
+// not merely the end of its stream.
+func TestMalformedSubgroupObjectClosesTheSession(t *testing.T) {
+	object := func(delta, length uint64, rest ...byte) []byte {
+		return append(vi64.Append(vi64.Append(nil, delta), length), rest...)
+	}
+	for name, tc := range map[string]struct {
+		objects []byte
+		fin     bool
+	}{
+		// The first Object is 2^64-1, so the next one has no ID.
+		"object ID overflow": {objects: append(object(math.MaxUint64, 1, 'a'), object(0, 1, 'b')...)},
+		// A zero-length Object whose status is none of the three defined.
+		"invalid status": {objects: object(0, 0, 99)},
+		// Ten bytes of payload promised, three sent, then FIN.
+		"truncated object": {objects: object(0, 10, 'a', 'b', 'c'), fin: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			forEachVersion(t, func(t *testing.T, version wire2.Version) {
+				client, _, stream := subscribeWithRawSubgroup(t, version)
+				_, err := stream.Write(tc.objects)
+				require.NoError(t, err)
+				if tc.fin {
+					require.NoError(t, stream.Close())
+				}
+				awaitViolation(t, client, "malformed object")
+			})
+		})
+	}
+}
+
+// A subgroup stream reset part-way through an Object costs only the stream.
+func TestSubgroupResetInsideAnObject(t *testing.T) {
+	forEachVersion(t, func(t *testing.T, version wire2.Version) {
+		client, _, stream := subscribeWithRawSubgroup(t, version)
+		_, err := stream.Write(append(vi64.Append(vi64.Append(nil, 0), 10), 'a', 'b'))
+		require.NoError(t, err)
+		stream.Reset(uint32(StreamErrorCancelled))
+		synctest.Wait()
+		assert.NoError(t, client.Context().Err())
+	})
+}
+
+// A FETCH response record that cannot be parsed closes the session too.
+func TestMalformedFetchObjectClosesTheSession(t *testing.T) {
+	for name, record := range map[string][]byte{
+		// The first record has no prior Object to take a Group from.
+		"no group delta first": vi64.Append(nil, 0x04),
+		// Serialization Flags with nothing after them, then FIN.
+		"truncated record": vi64.Append(nil, 0x0C),
+	} {
+		t.Run(name, func(t *testing.T) {
+			forEachVersion(t, func(t *testing.T, version wire2.Version) {
+				var server *Session
+				server = &Session{FetchHandler: FetchHandlerFunc(func(r *FetchRequest) {
+					stream, err := server.conn.OpenUniStreamSync(r.Context())
+					if err != nil {
+						return
+					}
+					_, _ = stream.Write(append(wire2.AppendFetchHeader(nil, r.RequestID()), record...))
+					_ = stream.Close()
+					_ = r.write(&wire2.FetchOk{EndLocation: wire2.Location{Group: 5}, Parameters: wire2.Parameters{}})
+				})}
+				client := &Session{}
+				runSessionsVersion(t, version, client, server)
+
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				_, _ = client.Fetch(ctx, []string{"ns"}, "t", AbsoluteRange(Location{Group: 1}, Location{Group: 5}))
+				awaitViolation(t, client, "malformed object")
 			})
 		})
 	}
