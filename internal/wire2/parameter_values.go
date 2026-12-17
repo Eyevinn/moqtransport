@@ -131,6 +131,10 @@ func (pp Parameters) RendezvousTimeout() (time.Duration, bool) {
 
 // millis converts a wire duration in milliseconds, saturating at the largest
 // Duration rather than wrapping.
+// Millis converts a count of milliseconds from the wire to a Duration,
+// saturating rather than overflowing.
+func Millis(ms uint64) time.Duration { return millis(ms) }
+
 func millis(ms uint64) time.Duration {
 	const maxMillis = uint64(math.MaxInt64 / int64(time.Millisecond))
 	if ms > maxMillis {

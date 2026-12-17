@@ -114,6 +114,17 @@ type requestStream struct {
 	// where it sits in the exchange, in both directions.
 	scope parameterScope
 
+	// perspective is this endpoint's side of the session, which decides
+	// whether a GOAWAY it sends may name a New Session URI.
+	perspective Perspective
+
+	// goAway receives the GOAWAY the peer may send on a stream this endpoint
+	// opened, asking for the request to be issued again (draft-22 Section
+	// 9.2). Nil on a stream the peer opened: only the side answering a
+	// request may send GOAWAY on its stream, so there it reaches the
+	// request's handler, which refuses it as a protocol violation.
+	goAway *goAwayNotice
+
 	ctx       context.Context
 	cancelCtx context.CancelCauseFunc
 
@@ -125,6 +136,9 @@ type requestStream struct {
 	// readStopped records that STOP_SENDING has been sent, so that cancelling
 	// twice does not send it twice.
 	readStopped bool
+	// goAwaySent records that we sent GOAWAY on the stream; the draft allows
+	// one.
+	goAwaySent bool
 }
 
 // newRequestStream wraps an already-open bidirectional stream. parent is the
@@ -307,6 +321,14 @@ func (r *requestStream) readAll(handle func(wire2.ControlMessage) error) error {
 			if err := r.peerIDs.use(update.RequestID); err != nil {
 				return err
 			}
+		}
+		if goAway, ok := msg.(*wire2.GoAwayReq); ok && r.goAway != nil {
+			// The application decides whether to issue the request again,
+			// so the GOAWAY goes to it rather than to the request.
+			if err := r.goAway.receive(goAway.NewSessionURI, goAway.Timeout); err != nil {
+				return err
+			}
+			continue
 		}
 		if err := handle(msg); err != nil {
 			return err

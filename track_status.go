@@ -153,7 +153,9 @@ func (s *Session) TrackStatus(ctx context.Context, namespace []string, track str
 	if err != nil {
 		return TrackStatus{}, err
 	}
-	rs := newRequestStream(s.ctx, stream, s.qlog, s.version)
+	// A GOAWAY the peer sends on the stream is accepted and goes no further:
+	// the request is answered all the same, and there is nothing to move.
+	rs := s.newRequest(stream, true)
 	pending := &trackStatusRequest{answered: make(chan struct{})}
 
 	go func() {

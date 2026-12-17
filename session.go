@@ -8,6 +8,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Eyevinn/moqtransport/internal/wire2"
@@ -149,6 +150,20 @@ type Session struct {
 	// for, by the Request ID it gave them. A stream opened with FETCH_HEADER
 	// carries only that ID.
 	fetchReceivers map[uint64]fetchReceiver
+
+	// goAwayMu orders sending GOAWAY against admitting the peer's requests,
+	// so that every request is either admitted before the GOAWAY or refused
+	// after it.
+	goAwayMu   sync.Mutex
+	goAwaySent bool
+
+	// peerGoAway is the GOAWAY the peer sent on its control stream.
+	peerGoAway goAwayNotice
+
+	// openRequests counts the request streams, opened by either side, that
+	// have not ended. A GOAWAY timeout that passes with any still open closes
+	// the session with GOAWAY_TIMEOUT.
+	openRequests atomic.Int64
 }
 
 // trackAliasWait is how long an incoming data stream waits for the control
@@ -192,6 +207,7 @@ func (s *Session) Run(ctx context.Context, conn Connection) error {
 	s.pendingUni = newPendingStreams[pendingUniStream](s.MaxPendingStreams)
 	s.pendingBidi = newPendingStreams[Stream](s.MaxPendingStreams)
 	s.ctx, s.cancel = context.WithCancelCause(context.WithoutCancel(ctx))
+	s.peerGoAway.toServer = conn.Perspective() == PerspectiveServer
 
 	// Follow the caller's context without tying the session's lifetime to a
 	// context that may be a short-lived handshake one.
@@ -286,6 +302,20 @@ func (s *Session) checkPeerSetup(setup *wire2.Setup) error {
 		}
 	}
 	return ProtocolError{code: code, message: err.Error()}
+}
+
+// newRequest wraps the stream of a request, opened by either side, and counts
+// it among the open requests until it ends. A stream this endpoint opened can
+// receive GOAWAY from the peer answering the request.
+func (s *Session) newRequest(stream Stream, outgoing bool) *requestStream {
+	rs := newRequestStream(s.ctx, stream, s.qlog, s.version)
+	rs.perspective = s.conn.Perspective()
+	if outgoing {
+		rs.goAway = newGoAwayNotice(rs.perspective)
+	}
+	s.openRequests.Add(1)
+	context.AfterFunc(rs.ctx, func() { s.openRequests.Add(-1) })
+	return rs
 }
 
 // Context is cancelled when the session ends. [context.Cause] says why.
@@ -395,7 +425,7 @@ func (s *Session) Subscribe(ctx context.Context, namespace []string, track strin
 	if err != nil {
 		return nil, err
 	}
-	rs := newRequestStream(s.ctx, stream, s.qlog, s.version)
+	rs := s.newRequest(stream, true)
 	rt := newRemoteTrack(s.ctx, rs, s, msg.RequestID, namespace, track)
 	rt.paused = !forward
 	rt.filter, rt.hasFilter = activeFilter(msg.Parameters.LocationFilter())
@@ -697,7 +727,7 @@ func (s *Session) acceptBidiStreams() {
 }
 
 func (s *Session) handleBidiStream(stream Stream) {
-	rs := newRequestStream(s.ctx, stream, s.qlog, s.version)
+	rs := s.newRequest(stream, false)
 	msg, err := rs.readRequest()
 	if err != nil {
 		// A malformed request, or one that may not open a stream, ends the
@@ -720,9 +750,22 @@ func (s *Session) handleBidiStream(stream Stream) {
 	// REQUEST_UPDATEs that follow on the stream consume IDs too, and the
 	// stream checks those as they arrive.
 	if requestID, ok := wire2.RequestID(msg); ok {
-		if err := s.peerIDs.use(requestID); err != nil {
+		goingAway, err := s.admitRequest(requestID)
+		if err != nil {
 			rs.cancel(StreamErrorInternal, err)
 			s.fail(err)
+			return
+		}
+		if goingAway {
+			// After our GOAWAY, draft-18 Section 10.4 requires refusing every
+			// new request with GOING_AWAY, and draft-22 Section 9.2 allows
+			// it. The peer is to make it on the session it moves to. Whether
+			// the refusal reaches it changes nothing here.
+			_ = rs.finish(&wire2.RequestError{
+				ErrorCode:   uint64(RequestErrorGoingAway),
+				ErrorReason: "going away",
+			})
+			rs.cancel(StreamErrorCancelled, errRefusedGoingAway)
 			return
 		}
 	}
@@ -813,12 +856,15 @@ func (s *Session) readControlStream() {
 			s.controlStreamFailed(err)
 			return
 		}
-		if _, ok := msg.(*wire2.GoAwayCtrl); !ok {
+		goAway, ok := msg.(*wire2.GoAwayCtrl)
+		if !ok {
 			s.fail(errUnexpectedMessageOnControlStream)
 			return
 		}
-		// GOAWAY handling belongs with session migration, which is not
-		// implemented yet. Reading it keeps the stream moving.
+		if err := s.receivedGoAway(goAway); err != nil {
+			s.fail(err)
+			return
+		}
 	}
 }
 
