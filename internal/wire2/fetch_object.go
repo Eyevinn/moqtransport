@@ -171,7 +171,8 @@ func NewFetchReader(r byteReader, order GroupOrder, version Version) *FetchReade
 }
 
 // Next reads the next record. It returns io.EOF, and only io.EOF, when the
-// stream ends cleanly between records.
+// stream ends cleanly between records. A record that cannot be parsed is a
+// *MalformedObjectError, as SubgroupReader.Next describes.
 func (f *FetchReader) Next() (*FetchObject, error) {
 	flags, err := vi64.Read(f.r)
 	if err != nil {
@@ -191,16 +192,16 @@ func (f *FetchReader) Next() (*FetchObject, error) {
 	hasGroupDelta := flags&fetchFlagGroupIDDelta != 0
 	hasObjectDelta := flags&fetchFlagObjectIDDelta != 0
 	if !f.havePrior && (!hasGroupDelta || !hasObjectDelta) {
-		return nil, errFetchObjectNeedsPrior
+		return nil, malformedObject(errFetchObjectNeedsPrior)
 	}
 
 	if hasGroupDelta {
 		delta, err := vi64.Read(f.r)
 		if err != nil {
-			return nil, unexpectedEOF(err)
+			return nil, objectTruncated(err)
 		}
 		if obj.GroupID, err = f.resolveGroupID(delta); err != nil {
-			return nil, err
+			return nil, malformedObject(err)
 		}
 	} else {
 		obj.GroupID = f.priorGroupID
@@ -219,25 +220,25 @@ func (f *FetchReader) Next() (*FetchObject, error) {
 		obj.SubgroupID = 0
 	case FetchSubgroupPrior, FetchSubgroupPriorPlusOne:
 		if !f.havePriorObject {
-			return nil, errFetchObjectNeedsPrior
+			return nil, malformedObject(errFetchObjectNeedsPrior)
 		}
 		obj.SubgroupID = f.priorSubgroupID
 		if mode == FetchSubgroupPriorPlusOne {
 			if obj.SubgroupID == maxUint64 {
-				return nil, errSubgroupIDOverflow
+				return nil, malformedObject(errSubgroupIDOverflow)
 			}
 			obj.SubgroupID++
 		}
 	case FetchSubgroupExplicit:
 		if obj.SubgroupID, err = vi64.Read(f.r); err != nil {
-			return nil, unexpectedEOF(err)
+			return nil, objectTruncated(err)
 		}
 	}
 
 	if hasObjectDelta {
 		delta, err := vi64.Read(f.r)
 		if err != nil {
-			return nil, unexpectedEOF(err)
+			return nil, objectTruncated(err)
 		}
 		// A new Group restarts numbering, so the delta is the absolute Object
 		// ID; within a Group it is added to the prior ID. Note that it is
@@ -245,21 +246,21 @@ func (f *FetchReader) Next() (*FetchObject, error) {
 		if hasGroupDelta {
 			obj.ObjectID = delta
 		} else if obj.ObjectID, err = addWithoutOverflow(f.priorObjectID, delta); err != nil {
-			return nil, err
+			return nil, malformedObject(err)
 		}
 	} else if obj.ObjectID, err = addWithoutOverflow(f.priorObjectID, 1); err != nil {
-		return nil, err
+		return nil, malformedObject(err)
 	}
 
 	if flags&fetchFlagPriority != 0 {
 		priority, err := f.r.ReadByte()
 		if err != nil {
-			return nil, unexpectedEOF(err)
+			return nil, objectTruncated(err)
 		}
 		obj.Priority = priority
 	} else {
 		if !f.havePriorObject {
-			return nil, errFetchObjectNeedsPrior
+			return nil, malformedObject(errFetchObjectNeedsPrior)
 		}
 		obj.Priority = f.priorPriority
 	}
@@ -272,7 +273,7 @@ func (f *FetchReader) Next() (*FetchObject, error) {
 
 	payloadLen, err := vi64.Read(f.r)
 	if err != nil {
-		return nil, unexpectedEOF(err)
+		return nil, objectTruncated(err)
 	}
 	if payloadLen > 0 {
 		if obj.Payload, err = readBytes(f.r, payloadLen, f.MaxObjectSize); err != nil {
@@ -305,16 +306,16 @@ func (f *FetchReader) Next() (*FetchObject, error) {
 // Object immediately after an indicator and is the clearest statement of it.
 func (f *FetchReader) readEndOfRange(kind EndOfRange) (*FetchObject, error) {
 	if !kind.validIn(f.version) {
-		return nil, errInvalidSerializationFlags
+		return nil, malformedObject(errInvalidSerializationFlags)
 	}
 
 	obj := &FetchObject{EndOfRange: kind}
 	var err error
 	if obj.GroupID, err = vi64.Read(f.r); err != nil {
-		return nil, unexpectedEOF(err)
+		return nil, objectTruncated(err)
 	}
 	if obj.ObjectID, err = vi64.Read(f.r); err != nil {
-		return nil, unexpectedEOF(err)
+		return nil, objectTruncated(err)
 	}
 
 	// Only the Location advances: Subgroup ID and Priority still refer to the

@@ -372,9 +372,12 @@ func TestSubscriptionUpdate(t *testing.T) {
 	assert.False(t, open)
 }
 
-// An update that cannot be applied does not merely fail: Section 10.9.1 also
-// requires the subscription to end with UPDATE_FAILED.
-func TestSubscriptionUpdateFailureEndsSubscription(t *testing.T) {
+// A FORWARD value outside 0 and 1 is not an update that fails: Section
+// 10.2.12 makes it a PROTOCOL_VIOLATION, wherever it appears. The update is
+// refused as it is read, so nothing answers it. An update that fails for a
+// reason the draft gives a code to ends only the subscription; see
+// TestUpdateRangeFilterRejected.
+func TestSubscriptionUpdateInvalidForward(t *testing.T) {
 	req, peer, _ := newIncomingSubscribe(t, nil)
 
 	_, err := req.Accept()
@@ -383,7 +386,6 @@ func TestSubscriptionUpdateFailureEndsSubscription(t *testing.T) {
 	served := make(chan error, 1)
 	go func() { served <- req.run(req.handleMessage) }()
 
-	// A FORWARD value the draft does not define.
 	peer.send(t, &wire2.RequestUpdate{
 		RequestID: 2,
 		Parameters: wire2.Parameters{
@@ -391,15 +393,13 @@ func TestSubscriptionUpdateFailureEndsSubscription(t *testing.T) {
 		},
 	})
 
-	require.Error(t, <-served)
+	var protocolErr ProtocolError
+	require.ErrorAs(t, <-served, &protocolErr)
+	assert.Equal(t, SessionErrorProtocolViolation, protocolErr.Code())
 
 	sent := peer.sent(t)
-	require.Len(t, sent, 3)
+	require.Len(t, sent, 1)
 	assert.Equal(t, wire2.ControlMessageTypeSubscribeOk, sent[0].Type())
-	assert.Equal(t, wire2.ControlMessageTypeRequestError, sent[1].Type())
-	done, isDone := sent[2].(*wire2.PublishDone)
-	require.True(t, isDone)
-	assert.Equal(t, uint64(PublishDoneUpdateFailed), done.StatusCode)
 }
 
 // An update that arrives before the request has been answered has no

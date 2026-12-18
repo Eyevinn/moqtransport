@@ -8,6 +8,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Eyevinn/moqtransport/internal/wire2"
@@ -69,11 +70,13 @@ type Session struct {
 
 	// Path is the PATH Setup Option, the path-abempty portion of a moqt:// URI.
 	// It is for native QUIC clients only: a server that sends one, or anyone
-	// who sends one over WebTransport, has the session closed.
+	// who sends one over WebTransport, has the session closed with
+	// INVALID_PATH. A server reads the client's with PeerPath.
 	Path string
 
 	// Authority is the AUTHORITY Setup Option, naming the server the session is
-	// for when the transport does not.
+	// for when the transport does not. The same rules as for Path apply, with
+	// INVALID_AUTHORITY.
 	Authority string
 
 	// Implementation is a free-form name and version reported to the peer, for
@@ -147,6 +150,20 @@ type Session struct {
 	// for, by the Request ID it gave them. A stream opened with FETCH_HEADER
 	// carries only that ID.
 	fetchReceivers map[uint64]fetchReceiver
+
+	// goAwayMu orders sending GOAWAY against admitting the peer's requests,
+	// so that every request is either admitted before the GOAWAY or refused
+	// after it.
+	goAwayMu   sync.Mutex
+	goAwaySent bool
+
+	// peerGoAway is the GOAWAY the peer sent on its control stream.
+	peerGoAway goAwayNotice
+
+	// openRequests counts the request streams, opened by either side, that
+	// have not ended. A GOAWAY timeout that passes with any still open closes
+	// the session with GOAWAY_TIMEOUT.
+	openRequests atomic.Int64
 }
 
 // trackAliasWait is how long an incoming data stream waits for the control
@@ -190,6 +207,7 @@ func (s *Session) Run(ctx context.Context, conn Connection) error {
 	s.pendingUni = newPendingStreams[pendingUniStream](s.MaxPendingStreams)
 	s.pendingBidi = newPendingStreams[Stream](s.MaxPendingStreams)
 	s.ctx, s.cancel = context.WithCancelCause(context.WithoutCancel(ctx))
+	s.peerGoAway.toServer = conn.Perspective() == PerspectiveServer
 
 	// Follow the caller's context without tying the session's lifetime to a
 	// context that may be a short-lived handshake one.
@@ -222,6 +240,10 @@ func (s *Session) Run(ctx context.Context, conn Connection) error {
 		_ = s.closeWithError(SessionErrorProtocolViolation, err.Error())
 		return err
 	}
+	if err := s.checkPeerSetup(peerSetup); err != nil {
+		s.fail(err)
+		return err
+	}
 	s.peerSetup = peerSetup
 
 	// The handshake is done, so anything held while it ran can be handled now.
@@ -238,6 +260,63 @@ func (s *Session) Run(ctx context.Context, conn Connection) error {
 
 // Version returns the draft this session speaks.
 func (s *Session) Version() Version { return s.version }
+
+// PeerPath returns the PATH Setup Option the client sent, and whether it sent
+// one. Only a server can receive one: Run refuses it from a server or over
+// WebTransport. A server that does not serve the path closes the session with
+// SessionErrorInvalidPath (draft-18 Section 10.3.1.2, draft-22 Section 9.1.2).
+func (s *Session) PeerPath() (string, bool) {
+	if s.peerSetup == nil {
+		return "", false
+	}
+	return s.peerSetup.Path()
+}
+
+// PeerAuthority returns the AUTHORITY Setup Option the client sent, and
+// whether it sent one, on the same terms as PeerPath. A server that does not
+// serve the authority closes the session with SessionErrorInvalidAuthority.
+func (s *Session) PeerAuthority() (string, bool) {
+	if s.peerSetup == nil {
+		return "", false
+	}
+	return s.peerSetup.Authority()
+}
+
+// checkPeerSetup applies the rules on the peer's SETUP that depend on who
+// sent it and over what: PATH and AUTHORITY come only from a client on native
+// QUIC.
+func (s *Session) checkPeerSetup(setup *wire2.Setup) error {
+	err := wire2.ValidateSetup(setup,
+		s.conn.Perspective() == PerspectiveServer, s.conn.Protocol() == ProtocolWebTransport)
+	if err == nil {
+		return nil
+	}
+	code := SessionErrorProtocolViolation
+	var optionErr wire2.SetupOptionError
+	if errors.As(err, &optionErr) {
+		switch optionErr.Option {
+		case wire2.SetupOptionPath:
+			code = SessionErrorInvalidPath
+		case wire2.SetupOptionAuthority:
+			code = SessionErrorInvalidAuthority
+		}
+	}
+	return ProtocolError{code: code, message: err.Error()}
+}
+
+// newRequest wraps the stream of a request, opened by either side, and counts
+// it among the open requests until it ends. A stream this endpoint opened can
+// receive GOAWAY from the peer answering the request.
+func (s *Session) newRequest(stream Stream, outgoing bool) *requestStream {
+	rs := newRequestStream(s.ctx, stream, s.qlog, s.version)
+	rs.perspective = s.conn.Perspective()
+	if outgoing {
+		rs.goAway = newGoAwayNotice(rs.perspective)
+	}
+	s.openRequests.Add(1)
+	context.AfterFunc(rs.ctx, func() { s.openRequests.Add(-1) })
+	return rs
+}
 
 // Context is cancelled when the session ends. [context.Cause] says why.
 func (s *Session) Context() context.Context { return s.ctx }
@@ -346,7 +425,7 @@ func (s *Session) Subscribe(ctx context.Context, namespace []string, track strin
 	if err != nil {
 		return nil, err
 	}
-	rs := newRequestStream(s.ctx, stream, s.qlog, s.version)
+	rs := s.newRequest(stream, true)
 	rt := newRemoteTrack(s.ctx, rs, s, msg.RequestID, namespace, track)
 	rt.paused = !forward
 	rt.filter, rt.hasFilter = activeFilter(msg.Parameters.LocationFilter())
@@ -614,8 +693,7 @@ func (s *Session) handleSubgroupStream(stream ReceiveStream, reader *bufio.Reade
 		return nil
 	})
 	if err != nil {
-		s.abandonOversizedObject(stream, err)
-		s.failIfProtocolError(err)
+		s.dataStreamFailed(stream, err)
 	}
 	// The stream is over: deliver the end-of-subgroup marker (on sessions
 	// that asked for one) and count the stream toward the PUBLISH_DONE
@@ -649,7 +727,7 @@ func (s *Session) acceptBidiStreams() {
 }
 
 func (s *Session) handleBidiStream(stream Stream) {
-	rs := newRequestStream(s.ctx, stream, s.qlog, s.version)
+	rs := s.newRequest(stream, false)
 	msg, err := rs.readRequest()
 	if err != nil {
 		// A malformed request, or one that may not open a stream, ends the
@@ -672,9 +750,22 @@ func (s *Session) handleBidiStream(stream Stream) {
 	// REQUEST_UPDATEs that follow on the stream consume IDs too, and the
 	// stream checks those as they arrive.
 	if requestID, ok := wire2.RequestID(msg); ok {
-		if err := s.peerIDs.use(requestID); err != nil {
+		goingAway, err := s.admitRequest(requestID)
+		if err != nil {
 			rs.cancel(StreamErrorInternal, err)
 			s.fail(err)
+			return
+		}
+		if goingAway {
+			// After our GOAWAY, draft-18 Section 10.4 requires refusing every
+			// new request with GOING_AWAY, and draft-22 Section 9.2 allows
+			// it. The peer is to make it on the session it moves to. Whether
+			// the refusal reaches it changes nothing here.
+			_ = rs.finish(&wire2.RequestError{
+				ErrorCode:   uint64(RequestErrorGoingAway),
+				ErrorReason: "going away",
+			})
+			rs.cancel(StreamErrorCancelled, errRefusedGoingAway)
 			return
 		}
 	}
@@ -762,20 +853,60 @@ func (s *Session) readControlStream() {
 	for {
 		msg, err := s.control.read()
 		if err != nil {
-			if errors.Is(err, io.EOF) {
-				// Section 3.3: a control stream MUST NOT be closed for the
-				// life of the session.
-				s.fail(errControlStreamClosed)
-			}
+			s.controlStreamFailed(err)
 			return
 		}
-		if _, ok := msg.(*wire2.GoAwayCtrl); !ok {
+		goAway, ok := msg.(*wire2.GoAwayCtrl)
+		if !ok {
 			s.fail(errUnexpectedMessageOnControlStream)
 			return
 		}
-		// GOAWAY handling belongs with session migration, which is not
-		// implemented yet. Reading it keeps the stream moving.
+		if err := s.receivedGoAway(goAway); err != nil {
+			s.fail(err)
+			return
+		}
 	}
+}
+
+// controlStreamResetGrace is how long a failed read on the peer's control
+// stream waits for the connection to be reported closed before it is taken
+// for a reset; see controlStreamFailed.
+const controlStreamResetGrace = time.Second
+
+// controlStreamFailed ends the session when the peer's control stream stops
+// delivering messages. Section 3.3 forbids ending a control stream for the
+// life of the session, by FIN or by reset, and a message that cannot be
+// parsed is a PROTOCOL_VIOLATION there as anywhere.
+//
+// A read also fails when the connection goes away, which is no fault of the
+// stream, and the accept loops record why. The transport fails its streams
+// before it reports the connection closed, so a failure that is neither a FIN
+// nor a malformed message waits for that report, briefly, before it is taken
+// for a reset.
+func (s *Session) controlStreamFailed(err error) {
+	var malformed *wire2.MalformedError
+	switch {
+	case errors.Is(err, io.EOF):
+		err = errControlStreamClosed
+	case errors.As(err, &malformed):
+		err = ProtocolError{code: SessionErrorProtocolViolation, message: err.Error()}
+	default:
+		timer := time.NewTimer(controlStreamResetGrace)
+		defer timer.Stop()
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-s.conn.Context().Done():
+			return
+		case <-timer.C:
+		}
+		err = errControlStreamReset
+	}
+	if s.ctx.Err() != nil {
+		// The session ended first, which is what failed the read.
+		return
+	}
+	s.fail(err)
 }
 
 // receiveDatagrams delivers Objects sent with Object Forwarding Preference =
@@ -785,6 +916,10 @@ func (s *Session) receiveDatagrams() {
 		data, err := s.conn.ReceiveDatagram(s.ctx)
 		if err != nil {
 			return
+		}
+		if wire2.IsPaddingDatagram(data) {
+			// Section 11.5.2: the receiver MUST discard it.
+			continue
 		}
 		datagram, err := wire2.ParseObjectDatagram(data, s.version)
 		if err != nil {
@@ -823,8 +958,6 @@ func (s *Session) receiveDatagrams() {
 	}
 }
 
-// failIfProtocolError closes the session for errors that require it and lets
-// everything else stay local to the request it happened on.
 // headerFailed handles a unidirectional stream whose header could not be
 // read. A malformed header ends the session with a PROTOCOL_VIOLATION. A
 // stream that failed underneath it costs only that stream: a publisher may
@@ -839,6 +972,8 @@ func (s *Session) headerFailed(stream ReceiveStream, err error) {
 	stream.Stop(uint32(StreamErrorCancelled))
 }
 
+// failIfProtocolError closes the session for errors that require it and lets
+// everything else stay local to the request it happened on.
 func (s *Session) failIfProtocolError(err error) {
 	var protocolErr ProtocolError
 	if errors.As(err, &protocolErr) {
@@ -852,12 +987,21 @@ func (s *Session) maxObjectSize() uint64 {
 	return uint64(max(s.MaxObjectSize, 0))
 }
 
-// abandonOversizedObject stops a data stream whose reader gave up on an Object
-// over MaxObjectSize, so the peer stops sending the rest of it. The limit is
-// ours rather than the draft's, so the stream goes and the session stays.
-func (s *Session) abandonOversizedObject(stream ReceiveStream, err error) {
-	if errors.Is(err, wire2.ErrObjectTooLarge) {
+// dataStreamFailed handles a subgroup or fetch stream whose Objects could not
+// all be read. A malformed Object is a PROTOCOL_VIOLATION (Section 11.4) and
+// ends the session. One over MaxObjectSize stops the stream with
+// EXCESSIVE_LOAD, so the peer stops sending the rest of it: the limit is ours
+// rather than the draft's, so the stream goes and the session stays. A stream
+// that failed underneath, a reset say, costs only itself.
+func (s *Session) dataStreamFailed(stream ReceiveStream, err error) {
+	var malformed *wire2.MalformedObjectError
+	switch {
+	case errors.As(err, &malformed):
+		s.fail(ProtocolError{code: SessionErrorProtocolViolation, message: err.Error()})
+	case errors.Is(err, wire2.ErrObjectTooLarge):
 		stream.Stop(uint32(StreamErrorExcessiveLoad))
+	default:
+		s.failIfProtocolError(err)
 	}
 }
 
@@ -880,6 +1024,11 @@ var (
 	errControlStreamClosed = ProtocolError{
 		code:    SessionErrorProtocolViolation,
 		message: "peer closed its control stream",
+	}
+
+	errControlStreamReset = ProtocolError{
+		code:    SessionErrorProtocolViolation,
+		message: "peer reset its control stream",
 	}
 
 	errUnexpectedMessageOnControlStream = ProtocolError{

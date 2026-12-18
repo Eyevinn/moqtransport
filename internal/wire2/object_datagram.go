@@ -22,6 +22,17 @@ const (
 	datagramTypeValue = 0b0000_0000
 )
 
+// DatagramTypePadding is the type of a padding datagram (draft-18 Section
+// 11.5.2, draft-22 Section 11.5.2), which carries nothing but zero bytes.
+const DatagramTypePadding = 0x132B3E29
+
+// IsPaddingDatagram reports whether data is a padding datagram. The receiver
+// MUST discard one, so the bytes after the type are not even looked at.
+func IsPaddingDatagram(data []byte) bool {
+	t, _, err := vi64.Parse(data)
+	return err == nil && t == DatagramTypePadding
+}
+
 // ObjectDatagram is a single Object carried in a QUIC datagram
 // (Section 11.3.1). Its Object Forwarding Preference is Datagram, so it has no
 // Subgroup ID.

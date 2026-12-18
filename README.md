@@ -30,6 +30,9 @@ an in-process transport:
   `RemoteTrack.Refill`, `Session.FillHandler`), PUBLISH_STATE_NOTIFY
   (`Subscription.NotifyState`, `RemoteTrack.StateUpdates`) and
   MAX_REQUEST_UPDATES
+- GOAWAY in both directions: `Session.GoAway` and `Subscription.GoAway` send
+  one, with its timeout enforced, and `PeerGoAway` and `PeerGoingAway` on the
+  `Session` and on each outgoing request report the peer's
 
 Every request type is logged to qlog when a `Session.Qlogger` is set: control
 messages both ways, data stream types, Objects on subgroup and fetch streams,
@@ -42,9 +45,9 @@ WebTransport sessions are not scheduled, as webtransport-go exposes no stream
 priority.
 
 Not yet done: incoming PUBLISH and SUBSCRIBE_TRACKS, which are answered with
-`NOT_SUPPORTED`; GOAWAY-driven session migration, which is read and ignored;
-and draft-22's Range Filters, which are refused with `INVALID_FILTER` since no
-MAX_FILTER_RANGES is advertised.
+`NOT_SUPPORTED`; moving subscriptions to a new session after a GOAWAY, which
+is left to the application; and draft-22's Range Filters, which are refused
+with `INVALID_FILTER` since no MAX_FILTER_RANGES is advertised.
 
 ## Design
 
