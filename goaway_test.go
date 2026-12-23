@@ -2,6 +2,7 @@ package moqtransport
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -31,6 +32,55 @@ func TestGoAwayOnTheControlStream(t *testing.T) {
 		assert.NoError(t, client.Context().Err())
 		assert.NoError(t, server.Context().Err())
 		assert.ErrorIs(t, server.GoAway("", 0), ErrGoAwaySent)
+	})
+}
+
+// A GOAWAY that could not be sent does not count as sent: the peer's requests
+// are still served, and GoAway can be called again.
+func TestGoAwayDuringTheHandshake(t *testing.T) {
+	forEachVersion(t, func(t *testing.T, version wire2.Version) {
+		server := &Session{SubscribeHandler: SubscribeHandlerFunc(func(r *SubscribeRequest) { _, _ = r.Accept() })}
+		client := &Session{}
+		clientConn, serverConn := newMemConnPair(version.ALPN())
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		errs := make(chan error, 2)
+		go func() { errs <- server.Run(ctx, serverConn) }()
+		synctest.Wait() // The server has sent its SETUP and waits for the client's.
+		assert.ErrorIs(t, server.GoAway("", 0), errSessionNotRunning)
+
+		go func() { errs <- client.Run(ctx, clientConn) }()
+		require.NoError(t, <-errs)
+		require.NoError(t, <-errs)
+		defer func() { _ = client.Close(SessionErrorNoError, "test over") }()
+
+		_, err := client.Subscribe(ctx, []string{"ns"}, "t")
+		require.NoError(t, err)
+		require.NoError(t, server.GoAway("", 0))
+		<-client.PeerGoingAway()
+	})
+}
+
+// failingWrites is a SendStream whose writes fail.
+type failingWrites struct{ SendStream }
+
+func (failingWrites) Write([]byte) (int, error) { return 0, errors.New("write failed") }
+
+func TestGoAwayWriteFails(t *testing.T) {
+	forEachVersion(t, func(t *testing.T, version wire2.Version) {
+		client, server := &Session{}, &Session{}
+		runSessionsVersion(t, version, client, server)
+
+		local := server.control.local
+		server.control.local = failingWrites{local}
+		assert.ErrorContains(t, server.GoAway("", 0), "write failed")
+		goingAway, err := server.admitRequest(0)
+		require.NoError(t, err)
+		assert.False(t, goingAway)
+
+		server.control.local = local
+		assert.NoError(t, server.GoAway("", 0))
 	})
 }
 

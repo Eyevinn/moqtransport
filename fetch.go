@@ -87,6 +87,9 @@ type fetchReceiver interface {
 	// responseComplete reports that the stream ended: with a FIN when
 	// complete, otherwise by a reset or an error.
 	responseComplete(complete bool)
+	// fullName identifies the track the records are of, as
+	// RemoteTrack.fullName does.
+	fullName() string
 }
 
 // FetchRequest is an incoming FETCH.
@@ -437,6 +440,7 @@ type FetchStream struct {
 	session   fetchSession
 	requestID uint64
 	order     GroupOrder
+	trackName string
 
 	established   chan struct{}
 	establishOnce sync.Once
@@ -585,6 +589,9 @@ func (f *FetchStream) Close() error {
 // sent.
 func (f *FetchStream) awaitOrder(context.Context) (GroupOrder, error) { return f.order, nil }
 
+// fullName implements fetchReceiver.
+func (f *FetchStream) fullName() string { return f.trackName }
+
 // attach implements fetchReceiver.
 func (f *FetchStream) attach(ReceiveStream) bool { return true }
 
@@ -721,7 +728,7 @@ func (s *Session) Fetch(ctx context.Context, namespace []string, track string, f
 	} else if filter.Type != LocationFilterNone {
 		msg.Parameters = append(msg.Parameters, wire2.LocationFilterParameter(filter))
 	}
-	return s.fetch(ctx, msg, opts...)
+	return s.fetch(ctx, fullTrackName(namespace, track), msg, opts...)
 }
 
 // FetchRelative asks for the Objects immediately before a subscription's
@@ -736,7 +743,7 @@ func (s *Session) FetchRelative(ctx context.Context, subscription *RemoteTrack, 
 	if s.version != wire2.Version18 {
 		return nil, errJoiningFetchNotInDraft
 	}
-	return s.fetch(ctx, &wire2.Fetch{
+	return s.fetch(ctx, subscription.fullName(), &wire2.Fetch{
 		FetchType: wire2.FetchTypeRelativeJoining,
 		Joining: &wire2.JoiningFetch{
 			JoiningRequestID: subscription.RequestID(),
@@ -752,7 +759,7 @@ func (s *Session) FetchAbsolute(ctx context.Context, subscription *RemoteTrack, 
 	if s.version != wire2.Version18 {
 		return nil, errJoiningFetchNotInDraft
 	}
-	return s.fetch(ctx, &wire2.Fetch{
+	return s.fetch(ctx, subscription.fullName(), &wire2.Fetch{
 		FetchType: wire2.FetchTypeAbsoluteJoining,
 		Joining: &wire2.JoiningFetch{
 			JoiningRequestID: subscription.RequestID(),
@@ -761,7 +768,7 @@ func (s *Session) FetchAbsolute(ctx context.Context, subscription *RemoteTrack, 
 	}, opts...)
 }
 
-func (s *Session) fetch(ctx context.Context, msg *wire2.Fetch, opts ...FetchOption) (*FetchStream, error) {
+func (s *Session) fetch(ctx context.Context, fullName string, msg *wire2.Fetch, opts ...FetchOption) (*FetchStream, error) {
 	msg.RequestID = s.requestIDs.nextID()
 	if msg.Parameters == nil {
 		msg.Parameters = wire2.Parameters{}
@@ -793,6 +800,7 @@ func (s *Session) fetch(ctx context.Context, msg *wire2.Fetch, opts ...FetchOpti
 		session:       s,
 		requestID:     msg.RequestID,
 		order:         order,
+		trackName:     fullName,
 		established:   make(chan struct{}),
 		responseDone:  make(chan struct{}),
 		objects:       make(chan *FetchObject, fetchObjectBuffer),
@@ -964,7 +972,7 @@ func (s *Session) handleFetchStream(stream ReceiveStream, reader *bufio.Reader) 
 				fetch.responseComplete(true)
 				return
 			}
-			s.dataStreamFailed(stream, err)
+			s.dataStreamFailed(stream, fetch.fullName(), err)
 			fetch.responseComplete(false)
 			return
 		}

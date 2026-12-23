@@ -182,7 +182,11 @@ func (t *RemoteTrack) Track() string { return t.track }
 // fullName identifies the track for the DUPLICATE_TRACK_ALIAS check, which is
 // about a Track Alias naming two different tracks at once.
 func (t *RemoteTrack) fullName() string {
-	return strings.Join(t.namespace, "/") + "\x00" + t.track
+	return fullTrackName(t.namespace, t.track)
+}
+
+func fullTrackName(namespace []string, track string) string {
+	return strings.Join(namespace, "/") + "\x00" + track
 }
 
 // TrackAlias is the alias the publisher assigned, which Subgroups and
@@ -416,15 +420,24 @@ var ErrTooManyRequestUpdates = errors.New("too many unanswered REQUEST_UPDATEs")
 // subscriber that closed is not waiting for straggling data streams, nor for
 // the rest of a fill.
 func (t *RemoteTrack) Close() error {
-	t.cancel(StreamErrorCancelled, errSubscriptionClosedLocally)
-	t.finishDelivery(errSubscriptionClosedLocally)
+	t.end(StreamErrorCancelled, errSubscriptionClosedLocally)
+	return nil
+}
+
+// end cancels the subscription and its fills with code, and ends delivery at
+// once with cause.
+func (t *RemoteTrack) end(code StreamErrorCode, cause error) {
+	// First, so that the read cancel stops cannot become the cause.
+	t.cancelDelivery(cause)
+	t.cancelCtx(cause)
+	t.cancel(code, cause)
 	t.mu.Lock()
 	fills := append([]*FillStream(nil), t.fills...)
 	t.mu.Unlock()
 	for _, f := range fills {
-		_ = f.Close()
+		f.abandon(code, cause)
 	}
-	return nil
+	t.finishDelivery(cause)
 }
 
 // awaitEstablished blocks until the publisher has answered the SUBSCRIBE.
@@ -985,6 +998,26 @@ func (i *remoteTrackIndex) await(ctx context.Context, alias uint64) ([]*RemoteTr
 		case <-changed:
 		}
 	}
+}
+
+// named returns the subscriptions to the track named fullName, answered or not.
+func (i *remoteTrackIndex) named(fullName string) []*RemoteTrack {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	var named []*RemoteTrack
+	for _, tracks := range i.byAlias {
+		for _, t := range tracks {
+			if t.fullName() == fullName {
+				named = append(named, t)
+			}
+		}
+	}
+	for t := range i.pending {
+		if t.fullName() == fullName {
+			named = append(named, t)
+		}
+	}
+	return named
 }
 
 // lookup returns the subscriptions using alias now, without waiting.

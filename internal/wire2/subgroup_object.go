@@ -49,13 +49,14 @@ func NewSubgroupReader(h *SubgroupHeader, r byteReader, version Version) *Subgro
 // stream ends cleanly between Objects. An Object that cannot be parsed,
 // including one the stream ends part-way through, is a *MalformedObjectError,
 // which Section 11.4 makes a PROTOCOL_VIOLATION; one over MaxObjectSize is
-// ErrObjectTooLarge, and the stream failing underneath, a reset say, is
+// ErrObjectTooLarge, one with a Property that is not allowed on an Object is a
+// *MalformedTrackError, and the stream failing underneath, a reset say, is
 // returned as it is.
 func (s *SubgroupReader) Next() (*SubgroupObject, error) {
 	delta, err := vi64.Read(s.r)
 	if err != nil {
 		// A clean end here is the end of the subgroup, not a truncation.
-		return nil, err
+		return nil, objectStartFailed(err)
 	}
 
 	obj := &SubgroupObject{}

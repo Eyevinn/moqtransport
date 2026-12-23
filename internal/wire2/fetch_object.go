@@ -176,7 +176,7 @@ func NewFetchReader(r byteReader, order GroupOrder, version Version) *FetchReade
 func (f *FetchReader) Next() (*FetchObject, error) {
 	flags, err := vi64.Read(f.r)
 	if err != nil {
-		return nil, err
+		return nil, objectStartFailed(err)
 	}
 
 	if flags > fetchSerializationFlagMax {

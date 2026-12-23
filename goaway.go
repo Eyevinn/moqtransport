@@ -114,9 +114,10 @@ func (n *goAwayNotice) receive(uri string, timeoutMillis uint64) error {
 // it.
 //
 // The draft allows one GOAWAY per session; a second call returns
-// [ErrGoAwaySent].
+// [ErrGoAwaySent]. A call before Run has returned fails without sending
+// anything, and may be repeated once it has.
 func (s *Session) GoAway(uri string, timeout time.Duration) error {
-	if s.control == nil {
+	if !s.established.Load() {
 		return errSessionNotRunning
 	}
 	if err := checkGoAway(s.conn.Perspective(), uri, timeout); err != nil {
@@ -140,6 +141,10 @@ func (s *Session) GoAway(uri string, timeout time.Duration) error {
 	s.goAwayMu.Unlock()
 
 	if err := s.control.write(msg); err != nil {
+		// The peer was not told, so its requests must not be refused for it.
+		s.goAwayMu.Lock()
+		s.goAwaySent = false
+		s.goAwayMu.Unlock()
 		return err
 	}
 	if msg.Timeout > 0 {

@@ -145,6 +145,10 @@ func AppendObjectDatagram(buf []byte, d *ObjectDatagram) ([]byte, error) {
 //
 // The Type Flags are the same in both drafts: draft-19 restated draft-18's
 // list of valid types as a bitfield without changing which values are valid.
+//
+// A Property that is not allowed on an Object is a *MalformedTrackError. It is
+// the one error returned with a datagram, whose TrackAlias says which Track it
+// is about.
 func ParseObjectDatagram(data []byte, version Version) (*ObjectDatagram, error) {
 	t, n, err := vi64.Parse(data)
 	if err != nil {
@@ -203,7 +207,7 @@ func ParseObjectDatagram(data []byte, version Version) (*ObjectDatagram, error) 
 			return nil, err
 		}
 		if err = ValidateObjectProperties(d.Properties, version); err != nil {
-			return nil, err
+			return d, &MalformedTrackError{Err: err}
 		}
 		data = data[length:]
 	}

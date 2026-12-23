@@ -157,6 +157,10 @@ type Session struct {
 	goAwayMu   sync.Mutex
 	goAwaySent bool
 
+	// established is set once the handshake is done. Reading it true makes
+	// what Run set up before then safe to use from other goroutines.
+	established atomic.Bool
+
 	// peerGoAway is the GOAWAY the peer sent on its control stream.
 	peerGoAway goAwayNotice
 
@@ -245,6 +249,7 @@ func (s *Session) Run(ctx context.Context, conn Connection) error {
 		return err
 	}
 	s.peerSetup = peerSetup
+	s.established.Store(true)
 
 	// The handshake is done, so anything held while it ran can be handled now.
 	for _, held := range s.pendingUni.release() {
@@ -374,6 +379,12 @@ func (s *Session) setupMessage() (*wire2.Setup, error) {
 		setup.Options = append(setup.Options, wire2.PathOption(s.Path))
 	}
 	if s.Authority != "" {
+		if s.conn.Protocol() != ProtocolQUIC {
+			return nil, errAuthorityOverWebTransport
+		}
+		if s.conn.Perspective() != PerspectiveClient {
+			return nil, errAuthorityFromServer
+		}
 		setup.Options = append(setup.Options, wire2.AuthorityOption(s.Authority))
 	}
 	if s.Implementation != "" {
@@ -693,7 +704,7 @@ func (s *Session) handleSubgroupStream(stream ReceiveStream, reader *bufio.Reade
 		return nil
 	})
 	if err != nil {
-		s.dataStreamFailed(stream, err)
+		s.dataStreamFailed(stream, tracks[0].fullName(), err)
 	}
 	// The stream is over: deliver the end-of-subgroup marker (on sessions
 	// that asked for one) and count the stream toward the PUBLISH_DONE
@@ -922,6 +933,13 @@ func (s *Session) receiveDatagrams() {
 			continue
 		}
 		datagram, err := wire2.ParseObjectDatagram(data, s.version)
+		var malformedTrack *wire2.MalformedTrackError
+		if errors.As(err, &malformedTrack) {
+			if tracks, ok := s.remote.lookup(datagram.TrackAlias); ok {
+				s.trackMalformed(tracks[0].fullName(), err)
+			}
+			continue
+		}
 		if err != nil {
 			s.fail(err)
 			return
@@ -991,11 +1009,17 @@ func (s *Session) maxObjectSize() uint64 {
 // all be read. A malformed Object is a PROTOCOL_VIOLATION (Section 11.4) and
 // ends the session. One over MaxObjectSize stops the stream with
 // EXCESSIVE_LOAD, so the peer stops sending the rest of it: the limit is ours
-// rather than the draft's, so the stream goes and the session stays. A stream
-// that failed underneath, a reset say, costs only itself.
-func (s *Session) dataStreamFailed(stream ReceiveStream, err error) {
+// rather than the draft's, so the stream goes and the session stays. An Object
+// that makes its Track malformed ends what this endpoint has asked for of the
+// Track named fullName. A stream that failed underneath, a reset say, costs
+// only itself.
+func (s *Session) dataStreamFailed(stream ReceiveStream, fullName string, err error) {
 	var malformed *wire2.MalformedObjectError
+	var malformedTrack *wire2.MalformedTrackError
 	switch {
+	case errors.As(err, &malformedTrack):
+		stream.Stop(uint32(StreamErrorMalformedTrack))
+		s.trackMalformed(fullName, err)
 	case errors.As(err, &malformed):
 		s.fail(ProtocolError{code: SessionErrorProtocolViolation, message: err.Error()})
 	case errors.Is(err, wire2.ErrObjectTooLarge):
@@ -1004,6 +1028,40 @@ func (s *Session) dataStreamFailed(stream ReceiveStream, err error) {
 		s.failIfProtocolError(err)
 	}
 }
+
+// trackMalformed cancels every subscription and fetch this endpoint has for the
+// Track named fullName, as draft-18 Section 2.4.2 and draft-22 Section 12.1
+// require when the Track turns out to be malformed. The rest of the session is
+// not affected.
+func (s *Session) trackMalformed(fullName string, err error) {
+	// The parser's error is deliberately not wrapped: the Track's other data
+	// streams fail with this cause, and must not be taken for new violations.
+	cause := fmt.Errorf("%w: %v", ErrMalformedTrack, err)
+
+	s.mu.Lock()
+	var fetches []*FetchStream
+	for _, r := range s.fetchReceivers {
+		// A fill ends with its subscription.
+		if f, ok := r.(*FetchStream); ok && f.fullName() == fullName {
+			fetches = append(fetches, f)
+		}
+	}
+	s.mu.Unlock()
+
+	for _, t := range s.remote.named(fullName) {
+		t.end(StreamErrorMalformedTrack, cause)
+	}
+	for _, f := range fetches {
+		// First, so that the read this stops cannot become the cause.
+		f.cancelCtx(cause)
+		f.cancel(StreamErrorMalformedTrack, cause)
+	}
+}
+
+// ErrMalformedTrack is why a subscription or fetch ended when the publisher
+// sent an Object that the Track cannot have, such as one with a Property that
+// is only allowed on a Track.
+var ErrMalformedTrack = errors.New("malformed track")
 
 func namespaceFields(namespace []string) [][]byte {
 	fields := make([][]byte, len(namespace))
@@ -1018,6 +1076,9 @@ var (
 	errUnsupportedVersion    = errors.New("unsupported MOQT version")
 	errPathOverWebTransport  = errors.New("the PATH setup option is for native QUIC only")
 	errPathFromServer        = errors.New("only a client may send the PATH setup option")
+
+	errAuthorityOverWebTransport = errors.New("the AUTHORITY setup option is for native QUIC only")
+	errAuthorityFromServer       = errors.New("only a client may send the AUTHORITY setup option")
 
 	errRequestTypeNotSupported = errors.New("request type is not supported")
 

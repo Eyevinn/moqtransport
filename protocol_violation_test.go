@@ -137,6 +137,42 @@ func TestSetupOptionFromAServer(t *testing.T) {
 	}
 }
 
+// webTransportConn is a memConn that says it runs over WebTransport.
+type webTransportConn struct{ *memConn }
+
+func (webTransportConn) Protocol() Protocol { return ProtocolWebTransport }
+
+// Run refuses to send a PATH or AUTHORITY the peer would close the session
+// for, and says so locally.
+func TestSetupOptionRefusedLocally(t *testing.T) {
+	for name, tc := range map[string]struct {
+		session      *Session
+		server       bool
+		webTransport bool
+		want         error
+	}{
+		"PATH over WebTransport":      {session: &Session{Path: "/live"}, webTransport: true, want: errPathOverWebTransport},
+		"PATH from server":            {session: &Session{Path: "/live"}, server: true, want: errPathFromServer},
+		"AUTHORITY over WebTransport": {session: &Session{Authority: "example.com"}, webTransport: true, want: errAuthorityOverWebTransport},
+		"AUTHORITY from server":       {session: &Session{Authority: "example.com"}, server: true, want: errAuthorityFromServer},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client, server := newMemConnPair(wire2.Version22.ALPN())
+			end := client
+			if tc.server {
+				end = server
+			}
+			var conn Connection = end
+			if tc.webTransport {
+				conn = webTransportConn{end}
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			assert.ErrorIs(t, tc.session.Run(ctx, conn), tc.want)
+		})
+	}
+}
+
 // A server reads the PATH and AUTHORITY its client sent.
 func TestPeerPathAndAuthority(t *testing.T) {
 	forEachVersion(t, func(t *testing.T, version wire2.Version) {
@@ -237,6 +273,8 @@ func TestMalformedSubgroupObjectClosesTheSession(t *testing.T) {
 		"invalid status": {objects: object(0, 0, 99)},
 		// Ten bytes of payload promised, three sent, then FIN.
 		"truncated object": {objects: object(0, 10, 'a', 'b', 'c'), fin: true},
+		// The first byte of a two-byte Object ID Delta, then FIN.
+		"truncated object ID": {objects: []byte{0x80}, fin: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			forEachVersion(t, func(t *testing.T, version wire2.Version) {
@@ -271,6 +309,8 @@ func TestMalformedFetchObjectClosesTheSession(t *testing.T) {
 		"no group delta first": vi64.Append(nil, 0x04),
 		// Serialization Flags with nothing after them, then FIN.
 		"truncated record": vi64.Append(nil, 0x0C),
+		// The first byte of two-byte Serialization Flags, then FIN.
+		"truncated flags": {0x80},
 	} {
 		t.Run(name, func(t *testing.T) {
 			forEachVersion(t, func(t *testing.T, version wire2.Version) {
