@@ -84,7 +84,8 @@ type byteReader interface {
 //
 // Unknown Property types are not an error. Properties are relay-visible and
 // forwarded unchanged, so a parser that rejected what it did not recognise
-// would break the forwarding model; only scope violations are rejected.
+// would break the forwarding model; only scope violations are rejected, with a
+// *MalformedTrackError.
 func readProperties(r byteReader, version Version, limit uint64) (KVPList, error) {
 	length, err := vi64.Read(r)
 	if err != nil {
@@ -102,7 +103,7 @@ func readProperties(r byteReader, version Version, limit uint64) (KVPList, error
 		return nil, malformedObject(err)
 	}
 	if err := ValidateObjectProperties(pp, version); err != nil {
-		return nil, malformedObject(err)
+		return nil, &MalformedTrackError{Err: err}
 	}
 	return pp, nil
 }

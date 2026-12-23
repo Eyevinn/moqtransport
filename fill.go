@@ -156,15 +156,23 @@ func (f *FillStream) ReadObject(ctx context.Context) (*FetchObject, error) {
 // Close abandons the fill with STOP_SENDING on its stream. It leaves the
 // subscription alone (draft-22 Section 3.4.1).
 func (f *FillStream) Close() error {
+	f.abandon(StreamErrorCancelled, errFillClosedLocally)
+	return nil
+}
+
+// abandon stops the fill's stream with code and ends the fill with err.
+func (f *FillStream) abandon(code StreamErrorCode, err error) {
 	f.mu.Lock()
 	stream := f.stream
 	f.mu.Unlock()
 	if stream != nil {
-		stream.Stop(uint32(StreamErrorCancelled))
+		stream.Stop(uint32(code))
 	}
-	f.finish(false, errFillClosedLocally)
-	return nil
+	f.finish(false, err)
 }
+
+// fullName implements fetchReceiver: a fill is of its subscription's track.
+func (f *FillStream) fullName() string { return f.track.fullName() }
 
 // finish ends the fill. The first outcome wins.
 func (f *FillStream) finish(complete bool, err error) {

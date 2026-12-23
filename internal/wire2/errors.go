@@ -298,3 +298,25 @@ type unsupportedVersionError struct {
 func (e unsupportedVersionError) Error() string {
 	return fmt.Sprintf("no codecs for %v", e.version)
 }
+
+// objectStartFailed reports a failed read of the first varint of an Object. A
+// stream may end cleanly before it, which is io.EOF and stays that, but not
+// inside it.
+func objectStartFailed(err error) error {
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		return malformedObject(err)
+	}
+	return err
+}
+
+// MalformedTrackError is an Object that parsed but breaks the object model, by
+// carrying a Property that is not allowed on an Object. It makes the Track
+// malformed (draft-18 Section 2.4.2, draft-22 Section 12.1): the subscriptions
+// and fetches for that Track end, and the session carries on.
+type MalformedTrackError struct {
+	Err error
+}
+
+func (e *MalformedTrackError) Error() string { return "malformed track: " + e.Err.Error() }
+
+func (e *MalformedTrackError) Unwrap() error { return e.Err }
