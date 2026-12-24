@@ -249,7 +249,24 @@ func (r *FetchRequest) Accept(opts ...FetchOkOption) (*FetchResponse, error) {
 		stream: stream,
 		writer: wire2.NewFetchWriter(r.order, r.version),
 		qlog:   r.qlog,
+		onDone: r.served,
 	}, nil
+}
+
+// served ends the request once its response has been closed or reset, whether
+// or not the subscriber has finished its half of the request stream.
+//
+// Draft-22 Section 6.4.2.2 makes a FIN from the responder the signal that the
+// request is complete, and the subscriber may wait for it before finishing its
+// own half. Draft-18 gives a FIN after FETCH_OK no meaning, and a subscriber
+// could take it for the fetch having ended before its Objects have arrived, so
+// there our half is left open.
+func (r *FetchRequest) served() {
+	if r.version.AtLeast(wire2.Version22) {
+		// Fails only if the stream or the session is gone already.
+		_ = r.closeSend()
+	}
+	r.cancelCtx(errFetchServed)
 }
 
 // Reject answers with REQUEST_ERROR and finishes the stream. No Objects are
@@ -283,10 +300,16 @@ func (r *FetchRequest) handleMessage(msg wire2.ControlMessage) error {
 	// Section 10.9.1: a REQUEST_UPDATE that fails for a FETCH also resets the
 	// response stream. Nothing in a FETCH is updatable here, so the honest
 	// answer is that it failed.
-	return r.write(&wire2.RequestError{
+	err := r.write(&wire2.RequestError{
 		ErrorCode:   uint64(RequestErrorNotSupported),
 		ErrorReason: "updating a fetch is not supported",
 	})
+	if errors.Is(err, errRequestStreamSendClosed) {
+		// The update crossed the FIN that said the fetch is complete, so
+		// there is nothing left to update and no way to say so.
+		return nil
+	}
+	return err
 }
 
 var errFetchEndLocationUnknown = errors.New(
@@ -1006,6 +1029,10 @@ var (
 	// errJoiningFetchNotInDraft refuses a Joining FETCH on a draft-22
 	// session, where the subscription asks for its own fill instead.
 	errJoiningFetchNotInDraft = fmt.Errorf("%w: joining FETCH, replaced by fill in draft-20", ErrNotInThisDraft)
+
+	// errFetchServed is why a FetchRequest's context ends once its response
+	// has been closed or reset.
+	errFetchServed = errors.New("fetch response finished")
 
 	errFetchResponseClosed = errors.New("fetch response is closed")
 	errFetchClosedLocally  = errors.New("fetch cancelled by the application")

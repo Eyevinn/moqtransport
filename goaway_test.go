@@ -3,6 +3,7 @@ package moqtransport
 import (
 	"context"
 	"errors"
+	"io"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -232,6 +233,91 @@ func TestGoAwayTimeoutAfterTheRequestsEnded(t *testing.T) {
 		<-server.Context().Done()
 		assert.ErrorContains(t, context.Cause(server.Context()), SessionErrorNoError.String())
 	})
+}
+
+// A FETCH ends when its response does, closed or reset, even if the client
+// leaves its half of the request stream open. On draft-22 the client is told
+// with a FIN (Section 6.4.2.2); draft-18 gives a FIN there no meaning, so none
+// is sent.
+func TestServedFetchIsNotAnOpenRequest(t *testing.T) {
+	for name, end := range map[string]func(*FetchResponse){
+		"closed": func(r *FetchResponse) { _ = r.Close() },
+		"reset":  func(r *FetchResponse) { r.Reset(StreamErrorInternal) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			forEachVersion(t, func(t *testing.T, version wire2.Version) {
+				requests := make(chan *FetchRequest, 1)
+				responses := make(chan *FetchResponse, 1)
+				server := &Session{FetchHandler: FetchHandlerFunc(func(r *FetchRequest) {
+					response, err := r.Accept(WithFetchEndLocation(Location{Group: 1}))
+					if err != nil {
+						return
+					}
+					requests <- r
+					responses <- response
+				})}
+				client := &Session{}
+				runSessionsVersion(t, version, client, server)
+
+				// A client that sends its FETCH by hand and leaves its half open.
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				stream, err := client.conn.OpenStreamSync(ctx)
+				require.NoError(t, err)
+				msg := &wire2.Fetch{
+					RequestID: client.nextRequestID(), FetchType: wire2.FetchTypeStandalone,
+					TrackNamespace: [][]byte{[]byte("ns")}, TrackName: []byte("t"),
+					Parameters: wire2.Parameters{},
+				}
+				if version == wire2.Version18 {
+					msg.StartLocation, msg.EndLocation, err = wire2.V18FetchRange(
+						AbsoluteRange(Location{Group: 1}, Location{Group: 1}))
+					require.NoError(t, err)
+				}
+				buf, err := wire2.AppendControlMessage(nil, msg, version)
+				require.NoError(t, err)
+				_, err = stream.Write(buf)
+				require.NoError(t, err)
+
+				request, response := <-requests, <-responses
+				assert.NoError(t, request.Context().Err())
+				assert.Equal(t, int64(1), server.openRequests.Load())
+
+				finished := make(chan error, 1)
+				go func() {
+					_, err := io.Copy(io.Discard, stream)
+					finished <- err
+				}()
+				synctest.Wait()
+				assert.Empty(t, finished, "no FIN while the response is open")
+
+				end(response)
+				synctest.Wait()
+				assert.ErrorIs(t, context.Cause(request.Context()), errFetchServed)
+				assert.Zero(t, server.openRequests.Load())
+				if version == wire2.Version22 {
+					require.Len(t, finished, 1)
+					assert.NoError(t, <-finished)
+				} else {
+					assert.Empty(t, finished)
+				}
+
+				// An update that crosses the end of the fetch does no harm.
+				buf, err = wire2.AppendControlMessage(nil, &wire2.RequestUpdate{
+					RequestID: client.nextRequestID(), Parameters: wire2.Parameters{},
+				}, version)
+				require.NoError(t, err)
+				_, err = stream.Write(buf)
+				require.NoError(t, err)
+				synctest.Wait()
+				require.NoError(t, server.Context().Err())
+
+				require.NoError(t, server.GoAway("", 2*time.Second))
+				<-server.Context().Done()
+				assert.ErrorContains(t, context.Cause(server.Context()), SessionErrorNoError.String())
+			})
+		})
+	}
 }
 
 // A GOAWAY on a subscription's request stream asks the subscriber to
