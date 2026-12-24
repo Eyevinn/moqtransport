@@ -359,6 +359,45 @@ func TestFillEndsWithTheSubscription(t *testing.T) {
 	})
 }
 
+// Ending a subscription resets the fills still open, with MALFORMED_TRACK when
+// that is why it ended (Section 12.1).
+func TestFillResetCodeWhenTheSubscriptionCloses(t *testing.T) {
+	for code, want := range map[PublishDoneCode]StreamErrorCode{
+		PublishDoneMalformedTrack: StreamErrorMalformedTrack,
+		PublishDoneTrackEnded:     StreamErrorCancelled,
+	} {
+		t.Run(code.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				server := &Session{FillHandler: FillHandlerFunc(func(r *FillRequest) {
+					if _, err := r.Accept(); err != nil {
+						return
+					}
+					synctest.Wait()
+					_ = r.Subscription().Close(code, "")
+				})}
+				server.SubscribeHandler = SubscribeHandlerFunc(func(r *SubscribeRequest) {
+					_, _ = r.Accept(WithLargestObject(Location{Group: 1}))
+				})
+				client := &Session{}
+				runSessionsVersion(t, wire2.Version22, client, server)
+
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				track, err := client.Subscribe(ctx, []string{"ns"}, "track", WithFill())
+				require.NoError(t, err)
+				_, err = track.Fill().ReadObject(ctx)
+				require.ErrorIs(t, err, errFillReset)
+
+				// The stream keeps the error it ended with.
+				_, err = track.Fill().stream.Read(make([]byte, 1))
+				var reset *memStreamError
+				require.ErrorAs(t, err, &reset)
+				assert.Equal(t, want, StreamErrorCode(reset.code))
+			})
+		})
+	}
+}
+
 // A fill that names no Group Order inherits the subscription's, which here is
 // the publisher's preference from SUBSCRIBE_OK: the fill stream's Group ID
 // deltas can only be decoded once that has arrived.

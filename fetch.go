@@ -485,7 +485,11 @@ type FetchStream struct {
 	properties  KVPList
 	endOfTrack  bool
 	answered    bool
-	dataDone    bool
+
+	// dataErr is how the data stream ended, set before responseDone is
+	// closed: ErrFetchComplete for a FIN, and otherwise why the response is
+	// incomplete. Nil while it is open, and if the request ended first.
+	dataErr error
 }
 
 // fetchObjectBuffer is how many records are held for a consumer that is not
@@ -557,20 +561,24 @@ func (f *FetchStream) drained() (*FetchObject, error) {
 		return o, nil
 	default:
 	}
-	f.mu.Lock()
-	complete := f.dataDone
-	f.mu.Unlock()
-	if complete {
-		return nil, ErrFetchComplete
+	if err := f.dataEnd(); err != nil {
+		return nil, err
 	}
 	return nil, context.Cause(f.ctx)
 }
 
+// dataEnd returns dataErr.
+func (f *FetchStream) dataEnd() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.dataErr
+}
+
 // responseComplete records that the data stream has ended, cleanly or not.
 //
-// A completed fetch has nothing left to exchange on its request stream either,
-// but it can only be torn down once the answer has arrived: FETCH_OK may come
-// after the last Object.
+// A fetch whose response has ended has nothing left to exchange on its request
+// stream either, but it can only be torn down once the answer has arrived:
+// FETCH_OK may come after the last Object.
 //
 // "Arrived" means established is closed, not that the answer has been
 // recorded: between the two, a cancel here would end the request before
@@ -578,14 +586,22 @@ func (f *FetchStream) drained() (*FetchObject, error) {
 // ErrFetchComplete. Whichever of this and finishIfComplete runs second does
 // the cancel.
 func (f *FetchStream) responseComplete(complete bool) {
+	end := ErrFetchComplete
+	if !complete {
+		// What ended the request, if something did, is why the data stream
+		// failed too. Otherwise the publisher reset it.
+		if end = context.Cause(f.ctx); end == nil {
+			end = errFetchIncomplete
+		}
+	}
 	f.mu.Lock()
-	f.dataDone = complete
+	f.dataErr = end
 	f.mu.Unlock()
 
 	f.responseOnce.Do(func() { close(f.responseDone) })
 	select {
 	case <-f.established:
-		f.cancel(StreamErrorCancelled, ErrFetchComplete)
+		f.cancel(StreamErrorCancelled, end)
 	default:
 	}
 }
@@ -597,7 +613,7 @@ func (f *FetchStream) finishIfComplete() {
 	default:
 		return
 	}
-	f.cancel(StreamErrorCancelled, ErrFetchComplete)
+	f.cancel(StreamErrorCancelled, f.dataEnd())
 }
 
 // Close cancels the fetch. Section 5.2 requires STOP_SENDING on the request
@@ -1033,6 +1049,10 @@ var (
 	// errFetchServed is why a FetchRequest's context ends once its response
 	// has been closed or reset.
 	errFetchServed = errors.New("fetch response finished")
+
+	// errFetchIncomplete is how a fetch ends when its data stream was reset,
+	// or abandoned for an Object over MaxObjectSize.
+	errFetchIncomplete = errors.New("fetch response ended before it was complete")
 
 	errFetchResponseClosed = errors.New("fetch response is closed")
 	errFetchClosedLocally  = errors.New("fetch cancelled by the application")
