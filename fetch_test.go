@@ -557,3 +557,67 @@ func TestFetchPublisherFinishesAfterFetchOK(t *testing.T) {
 		assert.Equal(t, []byte("late"), records[0].Payload)
 	})
 }
+
+// A response the publisher resets is not complete: ReadObject delivers what
+// arrived before the reset and then says so, rather than ErrFetchComplete or
+// nothing at all. The reset may come before FETCH_OK.
+func TestFetchReset(t *testing.T) {
+	for name, tc := range map[string]struct {
+		objects     int
+		beforeReply bool
+	}{
+		"empty":           {objects: 0},
+		"after an object": {objects: 1},
+		"before FETCH_OK": {objects: 1, beforeReply: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			forEachVersion(t, func(t *testing.T, version wire2.Version) {
+				var server *Session
+				server = &Session{FetchHandler: FetchHandlerFunc(func(r *FetchRequest) {
+					// Written by hand, to put FETCH_OK on either side of the reset.
+					stream, err := server.conn.OpenUniStreamSync(r.Context())
+					if err != nil {
+						return
+					}
+					reply := func() {
+						ok := &wire2.FetchOk{EndLocation: Location{Group: 5}, Parameters: wire2.Parameters{}}
+						assert.NoError(t, r.write(ok))
+					}
+					if !tc.beforeReply {
+						reply()
+					}
+					response := &FetchResponse{stream: stream, writer: wire2.NewFetchWriter(r.order, version)}
+					_, err = stream.Write(wire2.AppendFetchHeader(nil, r.RequestID()))
+					assert.NoError(t, err)
+					for i := range tc.objects {
+						assert.NoError(t, response.WriteObject(Object{GroupID: 1, ObjectID: uint64(i), Payload: []byte("a")}))
+					}
+					synctest.Wait()
+					response.Reset(StreamErrorInternal)
+					if tc.beforeReply {
+						synctest.Wait()
+						reply()
+					}
+				})}
+				client := &Session{}
+				runSessionsVersion(t, version, client, server)
+
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				fetch, err := client.Fetch(ctx, []string{"ns"}, "track", AbsoluteRange(Location{Group: 1}, Location{Group: 5}))
+				require.NoError(t, err)
+				for range tc.objects {
+					record, err := fetch.ReadObject(ctx)
+					require.NoError(t, err)
+					assert.Equal(t, []byte("a"), record.Payload)
+				}
+				for range 2 {
+					record, err := fetch.ReadObject(ctx)
+					assert.Nil(t, record)
+					assert.ErrorIs(t, err, errFetchIncomplete)
+				}
+				assert.NoError(t, client.Context().Err())
+			})
+		})
+	}
+}

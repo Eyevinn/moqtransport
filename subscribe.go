@@ -641,9 +641,14 @@ func (s *Subscription) SendDatagram(o Object) error {
 // Stream Count is the subscriber's signal that it has seen everything.
 //
 // A fill stream still open is reset first: PUBLISH_DONE may only follow once
-// every stream of the subscription is closed, fill streams included.
+// every stream of the subscription is closed, fill streams included. The reset
+// says MALFORMED_TRACK if code does (Section 12.1), and CANCELLED otherwise.
 func (s *Subscription) Close(code PublishDoneCode, reason string) error {
-	s.resetFills(StreamErrorCancelled)
+	fillCode := StreamErrorCancelled
+	if code == PublishDoneMalformedTrack {
+		fillCode = StreamErrorMalformedTrack
+	}
+	s.resetFills(fillCode)
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
